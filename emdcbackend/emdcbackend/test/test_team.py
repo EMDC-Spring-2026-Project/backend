@@ -100,7 +100,12 @@ class TeamAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_judge_team_list_is_limited_to_assigned_contests(self):
-        assigned_team = Teams.objects.create(team_name="Assigned Team")
+        assigned_team = Teams.objects.create(
+            team_name="Assigned Team", journal_score=88, total_score=250,
+            preliminary_total_score=240, championship_score=275,
+            team_rank=1, cluster_rank=1, championship_rank=1,
+            advanced_to_championship=True, judge_disqualified=True,
+        )
         MapContestToTeam.objects.create(
             contestid=self.contest.id, teamid=assigned_team.id
         )
@@ -134,10 +139,28 @@ class TeamAPITests(APITestCase):
         list_response = self.client.get(reverse('get_all_teams'))
 
         self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        for field in (
+            "journal_score", "total_score", "preliminary_total_score",
+            "championship_score",
+        ):
+            self.assertEqual(detail_response.data["Team"][field], 0)
+        for field in ("team_rank", "cluster_rank", "championship_rank"):
+            self.assertIsNone(detail_response.data["Team"][field])
+        self.assertFalse(detail_response.data["Team"]["advanced_to_championship"])
+        self.assertFalse(detail_response.data["Team"]["judge_disqualified"])
         self.assertEqual(
             [team["id"] for team in list_response.data["teams"]],
             [assigned_team.id],
         )
+        self.assertEqual(list_response.data["teams"][0]["total_score"], 0)
+
+        self.contest.results_published = True
+        self.contest.save(update_fields=["results_published"])
+        published_response = self.client.get(
+            reverse('team_by_id', args=[assigned_team.id])
+        )
+        self.assertEqual(published_response.data["Team"]["total_score"], 250)
+        self.assertEqual(published_response.data["Team"]["team_rank"], 1)
 
     def test_create_team(self):
         url = reverse('create_team')

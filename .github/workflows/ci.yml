@@ -29,6 +29,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Reject private database exports
+        shell: bash
+        run: |
+          tracked_exports="$(git ls-files | grep -Ei '(^|/)(users|appdata|datadump|dump|whole)[^/]*\.json$|\.(sql|dump)(\.gz)?$' || true)"
+          if [ -n "$tracked_exports" ]; then
+            echo "Private database export files must not be committed:"
+            echo "$tracked_exports"
+            exit 1
+          fi
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

@@ -2,6 +2,8 @@ from django.urls import reverse
 from rest_framework.test import APITestCase
 from rest_framework import status
 from django.contrib.auth.models import User
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from datetime import date
 from unittest.mock import patch
 from ..models import (
@@ -13,6 +15,26 @@ from ..models import (
 
 
 class TabulationAPITests(APITestCase):
+    def test_contest_recalculation_uses_bounded_queries(self):
+        from ..views.tabulation import recompute_totals_and_ranks
+
+        for index in range(9):
+            team = Teams.objects.create(team_name=f"Query Team {index}")
+            MapContestToTeam.objects.create(
+                contestid=self.contest.id, teamid=team.id
+            )
+            MapClusterToTeam.objects.create(
+                clusterid=self.cluster.id, teamid=team.id
+            )
+
+        with CaptureQueriesContext(connection) as queries:
+            recompute_totals_and_ranks(self.contest.id)
+
+        self.assertLessEqual(
+            len(queries), 100,
+            f"Contest recalculation used {len(queries)} database queries",
+        )
+
     def test_redesign_total_includes_communication(self):
         self.cluster.cluster_type = "redesign"
         self.cluster.save()
@@ -60,7 +82,7 @@ class TabulationAPITests(APITestCase):
         self.assertEqual(self.team.redesign_score, 42)
 
     def test_penalties_are_averaged_across_judging_groups(self):
-        for index, penalty in enumerate((10, 20), start=1):
+        for index, penalty in enumerate((-6, -12), start=1):
             judge = Judge.objects.create(
                 first_name=f"Penalty {index}", last_name="Judge",
                 contestid=self.contest.id,
@@ -78,7 +100,9 @@ class TabulationAPITests(APITestCase):
             )
             other_sheet = Scoresheet.objects.create(
                 sheetType=ScoresheetEnum.OTHERPENALTIES, isSubmitted=True,
-                **{f"field{number}": index for number in range(1, 8)},
+                field1=-5,
+                field2=-5 if index == 2 else 0,
+                field3=0, field4=0, field5=0, field6=0, field7=0,
             )
             for sheet in (run_sheet, other_sheet):
                 MapScoresheetToTeamJudge.objects.create(
@@ -91,9 +115,9 @@ class TabulationAPITests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.team.refresh_from_db()
-        self.assertEqual(self.team.penalties_score, 15)
-        self.assertEqual(self.team.preliminary_penalties_score, 10.5)
-        self.assertEqual(self.team.total_score, -25.5)
+        self.assertEqual(self.team.penalties_score, 9)
+        self.assertEqual(self.team.preliminary_penalties_score, 7.5)
+        self.assertEqual(self.team.total_score, -16.5)
 
     def test_standard_ties_use_machine_then_presentation_then_journal(self):
         from ..views.tabulation import sort_by_standard_round_tiebreakers
@@ -575,8 +599,6 @@ class TabulationAPITests(APITestCase):
     def test_preliminary_results_with_clusters(self):
         """Test preliminary_results returns correct cluster structure"""
         from ..models import MapContestToCluster
-        MapContestToCluster.objects.create(contestid=self.contest.id, clusterid=self.cluster.id)
-        
         url = reverse('preliminary_results')
         data = {"contestid": self.contest.id}
         response = self.client.put(url, data, format='json')
@@ -707,8 +729,6 @@ class TabulationAPITests(APITestCase):
         MapContestToTeam.objects.create(contestid=self.contest.id, teamid=team2.id)
         MapClusterToTeam.objects.create(clusterid=self.cluster.id, teamid=team1.id)
         MapClusterToTeam.objects.create(clusterid=self.cluster.id, teamid=team2.id)
-        MapContestToCluster.objects.create(contestid=self.contest.id, clusterid=self.cluster.id)
-        
         url = reverse('preliminary_results')
         data = {"contestid": self.contest.id}
         response = self.client.put(url, data, format='json')
@@ -838,8 +858,6 @@ class TabulationAPITests(APITestCase):
         )
         MapContestToTeam.objects.create(contestid=self.contest.id, teamid=disqualified_team.id)
         MapClusterToTeam.objects.create(clusterid=self.cluster.id, teamid=disqualified_team.id)
-        MapContestToCluster.objects.create(contestid=self.contest.id, clusterid=self.cluster.id)
-        
         url = reverse('tabulate_scores')
         data = {"contestid": self.contest.id}
         response = self.client.put(url, data, format='json')

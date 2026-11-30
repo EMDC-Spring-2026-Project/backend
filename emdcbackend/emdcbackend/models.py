@@ -17,20 +17,55 @@ class MapContestToJudge(models.Model):
     contestid = models.IntegerField(db_index=True)
     judgeid = models.IntegerField(db_index=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["contestid", "judgeid"], name="uniq_contest_judge")
+        ]
+
 
 class MapContestToTeam(models.Model):
     contestid = models.IntegerField(db_index=True)
     teamid = models.IntegerField(db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["contestid", "teamid"], name="uniq_contest_team")
+        ]
+
+
+class JudgeDisqualificationVote(models.Model):
+    teamid = models.IntegerField(db_index=True)
+    judgeid = models.IntegerField(db_index=True)
+    judge_disqualified = models.BooleanField()
+    created_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["teamid", "judgeid"],
+                name="unique_judge_disqualification_vote",
+            )
+        ]
 
 
 class MapContestToOrganizer(models.Model):
     contestid = models.IntegerField(db_index=True)
     organizerid = models.IntegerField(db_index=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["contestid", "organizerid"], name="uniq_contest_organizer")
+        ]
+
 
 class MapContestToCluster(models.Model):
     contestid = models.IntegerField(db_index=True)
     clusterid = models.IntegerField(db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["contestid", "clusterid"], name="uniq_contest_cluster")
+        ]
 
 
 class Judge(models.Model):
@@ -90,6 +125,11 @@ class MapClusterToTeam(models.Model):
     clusterid = models.IntegerField(db_index=True)
     teamid = models.IntegerField(db_index=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["clusterid", "teamid"], name="uniq_cluster_team")
+        ]
+
 
 class Teams(models.Model):
     team_name = models.CharField(max_length=99)
@@ -147,6 +187,14 @@ class MapUserToRole(models.Model):
     uuid = models.IntegerField()
     relatedid = models.IntegerField()
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["uuid", "role", "relatedid"],
+                name="uniq_user_role_target",
+            )
+        ]
+
 
 class Coach(models.Model):
     first_name = models.CharField(max_length=50)
@@ -161,6 +209,11 @@ class Admin(models.Model):
 class MapCoachToTeam(models.Model):
     teamid = models.IntegerField()
     coachid = models.IntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["teamid", "coachid"], name="uniq_team_coach")
+        ]
 
 
 class Organizer(models.Model):
@@ -224,6 +277,58 @@ class Scoresheet(models.Model):
     field41 = models.FloatField(null=True, blank=True)
     field42 = models.FloatField(null=True, blank=True)
 
+    @staticmethod
+    def _penalty_value_error(value, points, *, increment=False, maximum_count=None):
+        """Validate stored penalty points against the choices shown to judges."""
+        if value is None:
+            return None
+        numeric_value = float(value)
+        if numeric_value > 0:
+            return "Penalty points must be zero or negative."
+        if increment:
+            if numeric_value % points != 0:
+                return f"Penalty must be a multiple of {points}."
+            if maximum_count is not None and abs(numeric_value) > points * maximum_count:
+                return f"Penalty cannot exceed {points * maximum_count} points."
+            return None
+        if numeric_value not in (0, -points):
+            return f"Penalty must be either 0 or -{points}."
+        return None
+
+    def _validate_penalty_values(self):
+        errors = {}
+        if self.sheetType == ScoresheetEnum.RUNPENALTIES:
+            rules = {
+                1: (3, True), 2: (5, False), 3: (5, False), 4: (5, False),
+                5: (5, False), 6: (5, True), 7: (10, False), 8: (20, False),
+                10: (3, True), 11: (5, False), 12: (5, False),
+                13: (5, False), 14: (5, False), 15: (5, True),
+                16: (10, False), 17: (20, False),
+            }
+            for field_number, (points, increment) in rules.items():
+                error = self._penalty_value_error(
+                    getattr(self, f"field{field_number}"), points,
+                    increment=increment, maximum_count=1000 if increment else None,
+                )
+                if error:
+                    errors[f"field{field_number}"] = error
+        elif self.sheetType == ScoresheetEnum.OTHERPENALTIES:
+            rules = {
+                1: (5, False, None), 2: (5, False, None),
+                3: (10, False, None), 4: (10, False, None),
+                5: (10, False, None), 6: (10, False, None),
+                7: (10, True, 4),
+            }
+            for field_number, (points, increment, maximum_count) in rules.items():
+                error = self._penalty_value_error(
+                    getattr(self, f"field{field_number}"), points,
+                    increment=increment, maximum_count=maximum_count,
+                )
+                if error:
+                    errors[f"field{field_number}"] = error
+        if errors:
+            raise ModelValidationError(errors)
+
     def clean(self):
         if self.sheetType == ScoresheetEnum.RUNPENALTIES:
             required_fields = {
@@ -270,6 +375,8 @@ class Scoresheet(models.Model):
                 if getattr(self, field) is None:
                     raise ModelValidationError({field: f'{field.capitalize()} is required.'})
 
+        self._validate_penalty_values()
+
         rubric_limits = {
             ScoresheetEnum.PRESENTATION: [5, 5, 5, 5, 5, 5, 10, 10],
             ScoresheetEnum.JOURNAL: [5, 5, 5, 5, 10, 10, 5, 5],
@@ -300,6 +407,9 @@ class Scoresheet(models.Model):
             raise ModelValidationError(errors)
 
     def save(self, *args, **kwargs):
+        # Validate stored field types and lengths for drafts as well as submits,
+        # so bad numbers or oversized comments receive a validation response.
+        self.clean_fields()
         # Only run validation if the scoresheet is being submitted (not just saved as draft)
         if self.isSubmitted:
             self.clean()
@@ -311,6 +421,25 @@ class MapScoresheetToTeamJudge(models.Model):
     judgeid = models.IntegerField()
     scoresheetid = models.IntegerField()
     sheetType = models.IntegerField(choices=ScoresheetEnum.choices)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["teamid", "judgeid", "sheetType"],
+                name="uniq_team_judge_sheet_type",
+            ),
+            models.UniqueConstraint(fields=["scoresheetid"], name="uniq_scoresheet_mapping"),
+        ]
+
+
+class ScoreCorrectionAudit(models.Model):
+    scoresheetid = models.IntegerField(db_index=True)
+    user_id = models.IntegerField(db_index=True)
+    actor_name = models.CharField(max_length=120)
+    reason = models.CharField(max_length=500)
+    old_values = models.JSONField()
+    new_values = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
 
 
 class SpecialAward(models.Model):
@@ -329,17 +458,37 @@ class MapBallotToVote(models.Model):
     ballotid = models.IntegerField()
     voteid = models.IntegerField()
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["ballotid", "voteid"], name="uniq_ballot_vote")
+        ]
+
 class MapVoteToAward(models.Model):
     awardid = models.IntegerField()
     voteid = models.IntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["awardid", "voteid"], name="uniq_award_vote")
+        ]
 
 class MapTeamToVote(models.Model):
     teamid = models.IntegerField()
     voteid = models.IntegerField()
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["teamid", "voteid"], name="uniq_team_vote")
+        ]
+
 class MapAwardToContest(models.Model):
     contestid = models.IntegerField()
     awardid = models.IntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["contestid", "awardid"], name="uniq_contest_award")
+        ]
 
 
 # === ADDED: Global shared password storage for Organizer & Judge ===
