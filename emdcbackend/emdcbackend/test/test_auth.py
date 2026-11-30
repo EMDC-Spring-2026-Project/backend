@@ -2,13 +2,17 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 from django.contrib.auth.models import User
-from ..models import Admin, MapUserToRole
+from django.contrib.auth.hashers import make_password
+from django.core.cache import cache
+from django.test import Client
+from ..models import Admin, Judge, MapUserToRole, RoleSharedPassword
 from ..serializers import AdminSerializer
 from unittest.mock import patch
 
 class UserAuthTests(APITestCase):
 
     def setUp(self):
+        cache.clear()
         # Create a test user
         self.user_data = {
             'username': 'testuser',
@@ -31,6 +35,9 @@ class UserAuthTests(APITestCase):
             relatedid=self.admin.id
         )
 
+    def tearDown(self):
+        cache.clear()
+
     def test_login(self):
         url = reverse('login')
         response = self.client.post(url, {
@@ -52,6 +59,63 @@ class UserAuthTests(APITestCase):
         # Login endpoint returns JsonResponse, parse JSON manually
         response_data = response.json()
         self.assertEqual(response_data['detail'], 'Invalid credentials')
+
+    def test_login_uses_same_error_for_unknown_and_shared_password_accounts(self):
+        judge = Judge.objects.create(
+            first_name="Shared", last_name="Judge", phone_number="5551112222",
+            contestid=1,
+        )
+        judge_user = User.objects.create_user(username="shared-judge@example.com")
+        MapUserToRole.objects.create(uuid=judge_user.id, role=3, relatedid=judge.id)
+        RoleSharedPassword.objects.create(
+            role=3,
+            password_hash=make_password("CorrectSharedPassword"),
+        )
+
+        known_response = self.client.post(reverse("login"), {
+            "username": judge_user.username,
+            "password": "wrong",
+        })
+        unknown_response = self.client.post(reverse("login"), {
+            "username": "unknown-judge@example.com",
+            "password": "wrong",
+        })
+
+        self.assertEqual(known_response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(unknown_response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(known_response.json(), unknown_response.json())
+
+    def test_login_limits_repeated_failed_attempts(self):
+        for _ in range(5):
+            response = self.client.post(reverse("login"), {
+                "username": "guessed@example.com",
+                "password": "wrong",
+            })
+            self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        response = self.client.post(reverse("login"), {
+            "username": "guessed@example.com",
+            "password": "wrong",
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_login_requires_csrf_token(self):
+        csrf_client = Client(enforce_csrf_checks=True)
+        blocked = csrf_client.post(reverse("login"), {
+            "username": self.user.username,
+            "password": "testpassword",
+        })
+        self.assertEqual(blocked.status_code, status.HTTP_403_FORBIDDEN)
+
+        csrf_response = csrf_client.get(reverse("csrf"))
+        csrf_token = csrf_response.json()["csrfToken"]
+        allowed = csrf_client.post(
+            reverse("login"),
+            {"username": self.user.username, "password": "testpassword"},
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(allowed.status_code, status.HTTP_200_OK)
 
     def test_signup(self):
         self.client.force_authenticate(user=self.user)

@@ -122,9 +122,45 @@ def _redesign_tiebreak_scores(team_id, contest_id):
 
 def sort_by_redesign_tiebreakers(teams, contest_id):
     teams = list(teams)
+    team_ids = [team.id for team in teams]
+    active_judge_ids = set(
+        judge_cluster_assignments_for_contest(contest_id).values_list(
+            "judgeid", flat=True
+        )
+    ) | set(
+        MapContestToJudge.objects.filter(contestid=contest_id).values_list(
+            "judgeid", flat=True
+        )
+    )
+    mappings = list(
+        MapScoresheetToTeamJudge.objects.filter(
+            teamid__in=team_ids,
+            judgeid__in=active_judge_ids,
+            sheetType=ScoresheetEnum.REDESIGN,
+        ).values_list("teamid", "scoresheetid")
+    )
+    sheets = {
+        sheet_id: (field1, field2)
+        for sheet_id, field1, field2 in Scoresheet.objects.filter(
+            id__in=[scoresheet_id for _, scoresheet_id in mappings],
+            sheetType=ScoresheetEnum.REDESIGN,
+            isSubmitted=True,
+        ).values_list("id", "field1", "field2")
+    }
+    totals = {team_id: [0.0, 0.0, 0] for team_id in team_ids}
+    for team_id, scoresheet_id in mappings:
+        fields = sheets.get(scoresheet_id)
+        if fields is None:
+            continue
+        totals[team_id][0] += _numeric(fields[0])
+        totals[team_id][1] += _numeric(fields[1])
+        totals[team_id][2] += 1
     category_scores = {
-        team.id: _redesign_tiebreak_scores(team.id, contest_id)
-        for team in teams
+        team_id: (
+            values[0] / values[2] if values[2] else 0.0,
+            values[1] / values[2] if values[2] else 0.0,
+        )
+        for team_id, values in totals.items()
     }
     return sorted(
         teams,
@@ -178,11 +214,19 @@ def _compute_totals_for_team(team: Teams, contest_id: int = None):
     # Then additional processing for championship/redesign if applicable
     is_championship_round = team.advanced_to_championship
     
+    # Resolve mappings and sheets in batches. The former implementation queried
+    # the database once or twice per scoresheet, which made contest-wide
+    # recalculation increasingly slow as judges and teams were added.
+    score_mappings = list(score_map)
+    sheets_by_id = Scoresheet.objects.in_bulk(
+        {mapping.scoresheetid for mapping in score_mappings}
+    )
+
     # Check if team has redesign scoresheets to determine if it's a redesign round
     has_redesign_sheets = any(
-        Scoresheet.objects.get(id=mapping.scoresheetid).sheetType == ScoresheetEnum.REDESIGN
-        for mapping in score_map
-        if Scoresheet.objects.filter(id=mapping.scoresheetid).exists()
+        sheets_by_id.get(mapping.scoresheetid)
+        and sheets_by_id[mapping.scoresheetid].sheetType == ScoresheetEnum.REDESIGN
+        for mapping in score_mappings
     )
     is_redesign_round = not team.advanced_to_championship and has_redesign_sheets
     
@@ -191,10 +235,13 @@ def _compute_totals_for_team(team: Teams, contest_id: int = None):
     preliminary_totals = [0] * 12  # For preliminary scoresheets
     championship_totals = [0] * 12  # For championship scoresheets
 
-    for mapping in score_map:
-        try:
-            sheet = Scoresheet.objects.get(id=mapping.scoresheetid)
-        except Scoresheet.DoesNotExist:
+    # These are transient accumulator attributes, so reset them on every run.
+    team._redesign_total = 0
+    team._redesign_judge_count = 0
+
+    for mapping in score_mappings:
+        sheet = sheets_by_id.get(mapping.scoresheetid)
+        if sheet is None:
             continue
         
         if not sheet.isSubmitted:
@@ -234,10 +281,6 @@ def _compute_totals_for_team(team: Teams, contest_id: int = None):
             preliminary_totals[6] += sum(abs(getattr(sheet, f"field{i}", 0) or 0) for i in range(1, 8))
             preliminary_totals[11] += 1  # Count of OTHERPENALTIES judges
         elif sheet.sheetType == ScoresheetEnum.REDESIGN:
-            # Initialize redesign rolling totals once per team
-            if not hasattr(team, '_redesign_total') or team._redesign_total is None:
-                team._redesign_total = 0
-                team._redesign_judge_count = 0
             # Include all seven rubric categories, including Communication.
             team._redesign_total += sum((getattr(sheet, f"field{i}", 0) or 0) for i in range(1, 8))
             team._redesign_judge_count += 1
@@ -269,19 +312,15 @@ def _compute_totals_for_team(team: Teams, contest_id: int = None):
 
     # compute averages and totals based on round type
     # Check if team is in championship or redesign cluster
-    team_clusters = MapClusterToTeam.objects.filter(teamid=team.id)
-    is_championship_round = False
-    is_redesign_round = False
-    
-    for mapping in team_clusters:
-        try:
-            cluster = JudgeClusters.objects.get(id=mapping.clusterid)
-            if cluster.cluster_type == 'championship':
-                is_championship_round = True
-            elif cluster.cluster_type == 'redesign':
-                is_redesign_round = True
-        except JudgeClusters.DoesNotExist:
-            continue
+    team_cluster_ids = MapClusterToTeam.objects.filter(
+        teamid=team.id
+    ).values_list("clusterid", flat=True)
+    cluster_types = set(
+        JudgeClusters.objects.filter(id__in=team_cluster_ids)
+        .values_list("cluster_type", flat=True)
+    )
+    is_championship_round = 'championship' in cluster_types
+    is_redesign_round = 'redesign' in cluster_types
     
     # ALWAYS calculate preliminary scores for ALL teams first
     team.presentation_score = round(qdiv(preliminary_totals[0], preliminary_totals[1]), 2)
@@ -358,20 +397,16 @@ def _compute_totals_for_team(team: Teams, contest_id: int = None):
 
 def set_team_rank(data):
     """Set preliminary rank by preliminary_total_score for ALL teams in the contest."""
-    contest_team_ids = MapContestToTeam.objects.filter(contestid=data["contestid"])
-    contestteams = []
-    for mapping in contest_team_ids:
-        try:
-            t = Teams.objects.get(id=mapping.teamid)
-            contestteams.append(t)
-        except Teams.DoesNotExist:
-            continue
+    team_ids = MapContestToTeam.objects.filter(
+        contestid=data["contestid"]
+    ).values_list("teamid", flat=True)
+    contestteams = list(Teams.objects.filter(id__in=team_ids))
 
     # Sort by preliminary_total_score for preliminary ranking
     contestteams = sort_by_standard_round_tiebreakers(contestteams)
     for rank, team in enumerate(contestteams, start=1):
         team.team_rank = rank
-        team.save()
+    Teams.objects.bulk_update(contestteams, ["team_rank"])
 
 
 def set_cluster_rank(data):
@@ -382,61 +417,50 @@ def set_cluster_rank(data):
             contestid=data["contestid"]
         ).values_list("teamid", flat=True)
         cluster_team_ids = cluster_team_ids.filter(teamid__in=contest_team_ids)
-    clusterteams = []
-    for mapping in cluster_team_ids:
-        try:
-            t = Teams.objects.get(id=mapping.teamid)
-            clusterteams.append(t)
-        except Teams.DoesNotExist:
-            continue
+    clusterteams = list(
+        Teams.objects.filter(
+            id__in=cluster_team_ids.values_list("teamid", flat=True)
+        )
+    )
 
     clusterteams = sort_by_standard_round_tiebreakers(clusterteams)
     for rank, team in enumerate(clusterteams, start=1):
         team.cluster_rank = rank
-        team.save()
+    Teams.objects.bulk_update(clusterteams, ["cluster_rank"])
 
 
 def set_redesign_rank(contest_id):
     """Set redesign-specific rank by redesign_score for teams in redesign clusters only."""
-    # Get all redesign clusters
-    redesign_clusters = JudgeClusters.objects.filter(cluster_type='redesign')
-    redesign_teams = []
-    
-    for cluster in redesign_clusters:
-        # Get teams in this redesign cluster
-        cluster_team_ids = MapClusterToTeam.objects.filter(clusterid=cluster.id)
-        for team_mapping in cluster_team_ids:
-            try:
-                team = Teams.objects.get(id=team_mapping.teamid)
-                # Only include teams from this specific contest
-                contest_mapping = MapContestToTeam.objects.filter(teamid=team.id, contestid=contest_id)
-                if contest_mapping.exists():
-                    redesign_teams.append(team)
-            except Teams.DoesNotExist:
-                continue
+    redesign_cluster_ids = JudgeClusters.objects.filter(
+        cluster_type='redesign'
+    ).values_list("id", flat=True)
+    contest_team_ids = MapContestToTeam.objects.filter(
+        contestid=contest_id
+    ).values_list("teamid", flat=True)
+    redesign_team_ids = MapClusterToTeam.objects.filter(
+        clusterid__in=redesign_cluster_ids,
+        teamid__in=contest_team_ids,
+    ).values_list("teamid", flat=True)
+    redesign_teams = list(Teams.objects.filter(id__in=redesign_team_ids))
 
     # Sort by redesign_score instead of total_score
     # A team should appear only once even if legacy data maps it to more than
     # one redesign cluster. Stable ID fallback makes ties repeatable.
-    redesign_teams = list({team.id: team for team in redesign_teams}.values())
     redesign_teams = sort_by_redesign_tiebreakers(redesign_teams, contest_id)
     
     for rank, team in enumerate(redesign_teams, start=1):
         team.team_rank = rank
-        team.save()
+    Teams.objects.bulk_update(redesign_teams, ["team_rank"])
 
 
 def set_championship_rank(contest_id):
     """Set championship rankings for teams that advanced to championship for a specific contest."""
-    contest_team_ids = MapContestToTeam.objects.filter(contestid=contest_id)
-    championship_teams = []
-    for mapping in contest_team_ids:
-        try:
-            t = Teams.objects.get(id=mapping.teamid)
-            if t.advanced_to_championship:
-                championship_teams.append(t)
-        except Teams.DoesNotExist:
-            continue
+    team_ids = MapContestToTeam.objects.filter(
+        contestid=contest_id
+    ).values_list("teamid", flat=True)
+    championship_teams = list(
+        Teams.objects.filter(id__in=team_ids, advanced_to_championship=True)
+    )
 
     # Sort championship teams by total_score and set rankings
     championship_teams = sort_by_standard_round_tiebreakers(
@@ -444,7 +468,7 @@ def set_championship_rank(contest_id):
     )
     for rank, team in enumerate(championship_teams, start=1):
         team.championship_rank = rank
-        team.save()
+    Teams.objects.bulk_update(championship_teams, ["championship_rank"])
 
 
 def _ensure_requester_is_organizer_of_contest(user, contest_id: int):

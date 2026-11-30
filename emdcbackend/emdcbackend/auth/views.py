@@ -1,5 +1,6 @@
 """Session authentication and account-management API views."""
 
+import hashlib
 import logging
 
 from django.contrib.auth.models import User
@@ -7,6 +8,7 @@ from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.cache import cache
 
 from rest_framework import status
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
@@ -60,8 +62,47 @@ def parse_body(request):
     return request.POST
 
 
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_IP_FAILURE_LIMIT = 20
+LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
 
-@csrf_exempt  # CSRF is handled via credentials here; also enables cross-domain frontend login
+
+def _login_attempt_keys(request, username):
+    remote_address = request.META.get("REMOTE_ADDR", "unknown")
+    normalized_username = str(username).strip().casefold()
+    username_digest = hashlib.sha256(normalized_username.encode("utf-8")).hexdigest()
+    address_digest = hashlib.sha256(remote_address.encode("utf-8")).hexdigest()
+    return (
+        f"login-fail:user:{address_digest}:{username_digest}",
+        f"login-fail:ip:{address_digest}",
+    )
+
+
+def _increment_login_failure(key):
+    if cache.add(key, 1, timeout=LOGIN_FAILURE_WINDOW_SECONDS):
+        return 1
+    try:
+        return cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, timeout=LOGIN_FAILURE_WINDOW_SECONDS)
+        return 1
+
+
+def _invalid_login_response(request, username):
+    for key in _login_attempt_keys(request, username):
+        _increment_login_failure(key)
+    return JsonResponse({"detail": "Invalid credentials"}, status=401)
+
+
+def _login_is_limited(request, username):
+    user_key, ip_key = _login_attempt_keys(request, username)
+    return (
+        int(cache.get(user_key, 0)) >= LOGIN_FAILURE_LIMIT
+        or int(cache.get(ip_key, 0)) >= LOGIN_IP_FAILURE_LIMIT
+    )
+
+
+
 @ensure_csrf_cookie
 @require_POST
 def login_view(request):
@@ -71,6 +112,11 @@ def login_view(request):
 
     if not username or not password:
         return JsonResponse({"detail": "username and password are required."}, status=400)
+    if _login_is_limited(request, username):
+        return JsonResponse(
+            {"detail": "Too many login attempts. Please try again in 15 minutes."},
+            status=429,
+        )
 
     user = None
     shared_password_checked = False
@@ -89,16 +135,9 @@ def login_view(request):
                 if password_matches:
                     user = fallback_user
                 else:
-                    # Shared password exists but doesn't match
-                    return JsonResponse({
-                        "detail": "Invalid credentials. Please use the shared password for your role."
-                    }, status=401)
+                    return _invalid_login_response(request, username)
             except RoleSharedPassword.DoesNotExist:
-                # Shared password not set yet - judges/organizers can't login until admin sets it
-                role_name = "Organizer" if role_value == 2 else "Judge"
-                return JsonResponse({
-                    "detail": f"Shared password for {role_name}s has not been set yet. Please contact an administrator."
-                }, status=401)
+                return _invalid_login_response(request, username)
     except User.DoesNotExist:
         pass
 
@@ -110,7 +149,7 @@ def login_view(request):
         user = authenticate(request, username=username, password=password)
 
     if not user:
-        return JsonResponse({"detail": "Invalid credentials"}, status=401)
+        return _invalid_login_response(request, username)
 
     try:
         role = get_role(user.id)
@@ -122,6 +161,8 @@ def login_view(request):
         }, status=403)
 
     dj_login(request, user)  # sets the Django session HttpOnly cookie
+    for key in _login_attempt_keys(request, username):
+        cache.delete(key)
 
     return JsonResponse({"user": {"id": user.id, "username": user.username}, "role": role})
 

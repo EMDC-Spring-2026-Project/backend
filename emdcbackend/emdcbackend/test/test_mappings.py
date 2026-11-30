@@ -87,6 +87,14 @@ class MappingAPITests(APITestCase):
             contestid=self.contest.id, teamid=self.team.id
         )
         MapCoachToTeam.objects.create(teamid=self.team.id, coachid=self.coach.id)
+        coach_user = User.objects.create_user(
+            username="private-coach@example.com", password="testpassword"
+        )
+        MapUserToRole.objects.create(
+            uuid=coach_user.id, role=MapUserToRole.RoleEnum.COACH,
+            relatedid=self.coach.id,
+        )
+        self.client.force_authenticate(user=coach_user)
 
         response = self.client.get(
             reverse('teams_by_coach_id', args=[self.coach.id])
@@ -1413,6 +1421,10 @@ class MappingAPITests(APITestCase):
         self.assertTrue(scoresheet.isSubmitted)
 
     def test_submit_all_penalty_sheets_rejects_incomplete_sheet_atomically(self):
+        second_team = Teams.objects.create(team_name="Incomplete Penalty Team")
+        MapContestToTeam.objects.create(
+            contestid=self.contest.id, teamid=second_team.id
+        )
         complete_sheet = Scoresheet.objects.create(
             sheetType=ScoresheetEnum.RUNPENALTIES,
             isSubmitted=False,
@@ -1424,9 +1436,12 @@ class MappingAPITests(APITestCase):
         incomplete_sheet = Scoresheet.objects.create(
             sheetType=ScoresheetEnum.RUNPENALTIES, isSubmitted=False
         )
-        for scoresheet in (complete_sheet, incomplete_sheet):
+        for team, scoresheet in (
+            (self.team, complete_sheet),
+            (second_team, incomplete_sheet),
+        ):
             MapScoresheetToTeamJudge.objects.create(
-                teamid=self.team.id,
+                teamid=team.id,
                 judgeid=self.judge.id,
                 scoresheetid=scoresheet.id,
                 sheetType=ScoresheetEnum.RUNPENALTIES,

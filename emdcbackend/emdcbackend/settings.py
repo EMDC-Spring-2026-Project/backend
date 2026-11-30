@@ -57,9 +57,9 @@ def _env_bool(name: str, default: bool) -> bool:
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-secret-key-change-me")
 
 # DEBUG:
-#   - In dev: DEBUG=True
-#   - In prod: set DEBUG=0 in environment (or remove .local.env which sets it)
-DEBUG = _env_bool("DEBUG", default=True)
+#   - In dev: explicitly set DEBUG=1 in the development environment.
+#   - Production defaults to disabled when the setting is omitted.
+DEBUG = _env_bool("DEBUG", default=False)
 
 if not DEBUG and (not SECRET_KEY.strip() or SECRET_KEY == "dev-secret-key-change-me"):
     raise ImproperlyConfigured(
@@ -199,6 +199,47 @@ INSTALLED_APPS = [
     "corsheaders",
     "emdcbackend",
 ]
+
+
+# Send useful production and request logs to the container's standard output,
+# where the hosting platform can retain them and trigger alerts.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "verbose": {
+            "format": "{asctime} {levelname} {name} {message}",
+            "style": "{",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "verbose",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": os.getenv("LOG_LEVEL", "INFO"),
+    },
+    "loggers": {
+        "django.request": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "django.security": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "emdcbackend": {
+            "handlers": ["console"],
+            "level": os.getenv("EMDC_LOG_LEVEL", "INFO"),
+            "propagate": False,
+        },
+    },
+}
 
 
 # ============================================================================

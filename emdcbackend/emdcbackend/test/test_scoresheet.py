@@ -2,11 +2,13 @@ from django.urls import reverse
 from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 from rest_framework import status
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError as DjangoValidationError
 from unittest.mock import patch
 from ..models import (
     Scoresheet, ScoresheetEnum, Teams, Judge, MapScoresheetToTeamJudge,
-    Admin, MapUserToRole, MapContestToJudge, JudgeClusters, MapJudgeToCluster,
-    MapContestToCluster, MapContestToTeam, MapClusterToTeam,
+    Admin, Coach, MapCoachToTeam, MapUserToRole, MapContestToJudge,
+    JudgeClusters, MapJudgeToCluster, MapContestToCluster, MapContestToTeam,
+    MapClusterToTeam, ScoreCorrectionAudit,
 )
 from ..serializers import ScoresheetSerializer
 
@@ -82,10 +84,98 @@ class ScoresheetAPITests(APITestCase):
                 data = {"id": sheet.id, **payload}
                 url = reverse(endpoint, args=[sheet.id]) if method == "delete" else reverse(endpoint)
                 response = getattr(self.client, method)(url, data, format="json")
-                self.assertEqual(response.status_code, status.HTTP_409_CONFLICT, response.data)
+                expected = status.HTTP_403_FORBIDDEN if method == "delete" else status.HTTP_409_CONFLICT
+                self.assertEqual(response.status_code, expected, response.data)
                 sheet.refresh_from_db()
                 self.assertEqual(sheet.field1, 1)
                 self.assertTrue(sheet.isSubmitted)
+                MapScoresheetToTeamJudge.objects.filter(scoresheetid=sheet.id).delete()
+                sheet.delete()
+
+    def test_closed_score_correction_requires_identity_reason_and_creates_audit(self):
+        MapContestToTeam.objects.create(
+            contestid=self.contest.id,
+            teamid=self.team.id,
+        )
+        sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.PRESENTATION,
+            isSubmitted=True,
+            **{f"field{number}": 1.0 for number in range(1, 9)},
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id,
+            judgeid=self.judge.id,
+            scoresheetid=sheet.id,
+            sheetType=ScoresheetEnum.PRESENTATION,
+        )
+        self.contest.is_open = False
+        self.contest.save(update_fields=["is_open"])
+
+        missing_details = self.client.post(
+            reverse("update_scores"),
+            {"id": sheet.id, "field1": 2.0},
+            format="json",
+        )
+        self.assertEqual(missing_details.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(missing_details.data["correction_required"])
+        sheet.refresh_from_db()
+        self.assertEqual(sheet.field1, 1.0)
+
+        corrected = self.client.post(
+            reverse("update_scores"),
+            {
+                "id": sheet.id,
+                "field1": 2.0,
+                "correction_name": "Taylor Official",
+                "correction_reason": "Corrected the value from the signed paper sheet.",
+            },
+            format="json",
+        )
+
+        self.assertEqual(corrected.status_code, status.HTTP_200_OK, corrected.data)
+        sheet.refresh_from_db()
+        self.assertEqual(sheet.field1, 2.0)
+        audit = ScoreCorrectionAudit.objects.get(scoresheetid=sheet.id)
+        self.assertEqual(audit.user_id, self.user.id)
+        self.assertEqual(audit.actor_name, "Taylor Official")
+        self.assertEqual(audit.old_values, {"field1": 1.0})
+        self.assertEqual(audit.new_values, {"field1": 2.0})
+
+    def test_published_score_field_correction_is_audited(self):
+        MapContestToTeam.objects.create(
+            contestid=self.contest.id,
+            teamid=self.team.id,
+        )
+        sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.PRESENTATION,
+            isSubmitted=True,
+            **{f"field{number}": 1.0 for number in range(1, 9)},
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id,
+            judgeid=self.judge.id,
+            scoresheetid=sheet.id,
+            sheetType=ScoresheetEnum.PRESENTATION,
+        )
+        self.contest.results_published = True
+        self.contest.save(update_fields=["results_published"])
+
+        response = self.client.post(
+            reverse("edit_score_sheet_field"),
+            {
+                "id": sheet.id,
+                "field": "isSubmitted",
+                "new_value": False,
+                "correction_name": "Morgan Tabulation",
+                "correction_reason": "Reopened to enter a verified correction.",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        audit = ScoreCorrectionAudit.objects.get(scoresheetid=sheet.id)
+        self.assertEqual(audit.old_values, {"isSubmitted": True})
+        self.assertEqual(audit.new_values, {"isSubmitted": False})
 
     def test_final_round_locks_preliminary_sheets_for_all_teams(self):
         judge_user = User.objects.create_user(username="round-judge")
@@ -125,7 +215,7 @@ class ScoresheetAPITests(APITestCase):
             )
             self.assertEqual(response.status_code, 409, response.data)
         self.assertEqual(edit_field(journal).status_code, 409)
-        self.assertEqual(self.client.delete(reverse("delete_score_sheets", args=[journal.id])).status_code, 409)
+        self.assertEqual(self.client.delete(reverse("delete_score_sheets", args=[journal.id])).status_code, 403)
         journal.refresh_from_db()
         self.assertEqual(journal.field1, 2)
         for sheet_type in (ScoresheetEnum.CHAMPIONSHIP, ScoresheetEnum.REDESIGN):
@@ -292,6 +382,104 @@ class ScoresheetAPITests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_penalty_values_must_match_allowed_amounts(self):
+        valid_run_fields = {
+            **{f"field{number}": 0 for number in range(1, 9)},
+            **{f"field{number}": 0 for number in range(10, 18)},
+            "field1": -6,
+            "field2": -5,
+            "field6": -10,
+        }
+        valid = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.RUNPENALTIES,
+            isSubmitted=True,
+            **valid_run_fields,
+        )
+        self.assertEqual(valid.field1, -6)
+
+        for invalid_value in (-7, -100000, 5):
+            with self.subTest(invalid_value=invalid_value):
+                invalid_fields = dict(valid_run_fields)
+                invalid_fields["field1"] = invalid_value
+                with self.assertRaises(DjangoValidationError):
+                    Scoresheet.objects.create(
+                        sheetType=ScoresheetEnum.RUNPENALTIES,
+                        isSubmitted=True,
+                        **invalid_fields,
+                    )
+
+        general_fields = {f"field{number}": 0 for number in range(1, 8)}
+        general_fields.update(field1=-5, field7=-40)
+        general = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.OTHERPENALTIES,
+            isSubmitted=True,
+            **general_fields,
+        )
+        self.assertEqual(general.field7, -40)
+
+    def test_api_rejects_invalid_penalty_when_submitted(self):
+        sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.RUNPENALTIES, isSubmitted=False
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id, judgeid=self.judge.id,
+            scoresheetid=sheet.id, sheetType=ScoresheetEnum.RUNPENALTIES,
+        )
+        payload = {
+            "id": sheet.id,
+            "isSubmitted": True,
+            **{f"field{number}": 0 for number in range(1, 9)},
+            **{f"field{number}": 0 for number in range(10, 18)},
+            "field1": -7,
+        }
+
+        response = self.client.post(
+            reverse("update_scores"), payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("field1", response.data["errors"])
+        sheet.refresh_from_db()
+        self.assertFalse(sheet.isSubmitted)
+
+    def test_new_score_sheet_distinguishes_unanswered_from_zero(self):
+        from ..views.scoresheets import create_base_score_sheet
+
+        sheet = create_base_score_sheet(ScoresheetEnum.PRESENTATION)
+        self.assertIsNone(sheet.field1)
+        self.assertIsNone(sheet.field8)
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id, judgeid=self.judge.id,
+            scoresheetid=sheet.id, sheetType=ScoresheetEnum.PRESENTATION,
+        )
+
+        incomplete_response = self.client.post(
+            reverse("update_scores"),
+            {"id": sheet.id, "isSubmitted": True, "field1": 0},
+            format="json",
+        )
+        self.assertEqual(
+            incomplete_response.status_code, status.HTTP_400_BAD_REQUEST
+        )
+        self.assertIn("field2", incomplete_response.data["errors"])
+        sheet.refresh_from_db()
+        self.assertFalse(sheet.isSubmitted)
+        self.assertIsNone(sheet.field2)
+
+        complete_response = self.client.post(
+            reverse("update_scores"),
+            {
+                "id": sheet.id,
+                "isSubmitted": True,
+                **{f"field{number}": 0 for number in range(1, 9)},
+            },
+            format="json",
+        )
+        self.assertEqual(complete_response.status_code, status.HTTP_200_OK)
+        sheet.refresh_from_db()
+        self.assertTrue(sheet.isSubmitted)
+        self.assertEqual(sheet.field1, 0)
 
     def test_make_sheets_for_team_handles_empty_cluster(self):
         from ..views.scoresheets import make_sheets_for_team
@@ -530,6 +718,23 @@ class ScoresheetAPITests(APITestCase):
         scoresheet.refresh_from_db()
         self.assertEqual(scoresheet.field1, 99.0)
 
+    def test_invalid_draft_values_return_validation_errors_without_saving(self):
+        for field, value in (("field1", "abc"), ("field9", "x" * 501)):
+            for endpoint in ("edit_score_sheets", "update_scores", "edit_score_sheet_field"):
+                with self.subTest(field=field, endpoint=endpoint):
+                    sheet = Scoresheet.objects.create(
+                        sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False,
+                        field1=1, field9="Original comment",
+                    )
+                    payload = {"id": sheet.id, field: value}
+                    if endpoint == "edit_score_sheet_field":
+                        payload = {"id": sheet.id, "field": field, "new_value": value}
+                    response = self.client.post(reverse(endpoint), payload, format="json")
+                    self.assertEqual(response.status_code, 400, response.data)
+                    sheet.refresh_from_db()
+                    self.assertEqual(sheet.field1, 1)
+                    self.assertEqual(sheet.field9, "Original comment")
+
     def test_edit_score_sheet_field_rejects_non_score_attributes(self):
         scoresheet = Scoresheet.objects.create(
             sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False
@@ -598,6 +803,41 @@ class ScoresheetAPITests(APITestCase):
         self.assertFalse(scoresheet.isSubmitted)
         schedule_tabulation.assert_called_once_with(self.team.id)
 
+    def test_edit_endpoints_recalculate_when_submitted_sheet_changes_or_is_unsubmitted(self):
+        requests = (
+            ("edit_score_sheets", {"field1": 2.0, "isSubmitted": False}),
+            ("update_scores", {"field1": 2.0}),
+        )
+        for endpoint, changes in requests:
+            with self.subTest(endpoint=endpoint):
+                scoresheet = Scoresheet.objects.create(
+                    sheetType=ScoresheetEnum.PRESENTATION,
+                    isSubmitted=True,
+                    **{f"field{number}": 1.0 for number in range(1, 9)},
+                )
+                MapScoresheetToTeamJudge.objects.create(
+                    teamid=self.team.id,
+                    judgeid=self.judge.id,
+                    scoresheetid=scoresheet.id,
+                    sheetType=ScoresheetEnum.PRESENTATION,
+                )
+
+                with patch(
+                    "emdcbackend.views.scoresheets._schedule_tabulation_for_team"
+                ) as schedule_tabulation:
+                    response = self.client.post(
+                        reverse(endpoint),
+                        {"id": scoresheet.id, **changes},
+                        format="json",
+                    )
+
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                schedule_tabulation.assert_called_once_with(self.team.id)
+                MapScoresheetToTeamJudge.objects.filter(
+                    scoresheetid=scoresheet.id
+                ).delete()
+                scoresheet.delete()
+
     def test_delete_submitted_scoresheet_recalculates_team_results(self):
         scoresheet = Scoresheet.objects.create(
             sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=True,
@@ -617,7 +857,33 @@ class ScoresheetAPITests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.assertFalse(Scoresheet.objects.filter(id=scoresheet.id).exists())
+        self.assertFalse(MapScoresheetToTeamJudge.objects.filter(scoresheetid=scoresheet.id).exists())
         schedule_tabulation.assert_called_once_with(self.team.id)
+
+    def test_judge_and_organizer_cannot_delete_submitted_scoresheets(self):
+        from ..models import Organizer, MapContestToOrganizer
+
+        MapContestToTeam.objects.create(contestid=self.contest.id, teamid=self.team.id)
+        organizer = Organizer.objects.create(first_name="Test", last_name="Organizer")
+        MapContestToOrganizer.objects.create(contestid=self.contest.id, organizerid=organizer.id)
+        for role, related_id in ((3, self.judge.id), (2, organizer.id)):
+            user = User.objects.create_user(username=f"delete-role-{role}")
+            MapUserToRole.objects.create(uuid=user.id, role=role, relatedid=related_id)
+            self.client.force_authenticate(user)
+            sheet = Scoresheet.objects.create(
+                sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=True,
+                **{f"field{i}": 1 for i in range(1, 9)},
+            )
+            mapping = MapScoresheetToTeamJudge.objects.create(
+                teamid=self.team.id, judgeid=self.judge.id,
+                scoresheetid=sheet.id, sheetType=sheet.sheetType,
+            )
+            response = self.client.delete(reverse("delete_score_sheets", args=[sheet.id]))
+            self.assertEqual(response.status_code, 403, response.data)
+            self.assertTrue(Scoresheet.objects.filter(id=sheet.id).exists())
+            self.assertTrue(MapScoresheetToTeamJudge.objects.filter(id=mapping.id).exists())
+            mapping.delete()
+            sheet.delete()
 
     def test_update_scores(self):
         """Test updating multiple scores in a scoresheet"""
@@ -815,6 +1081,58 @@ class ScoresheetAPITests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_judge_and_coach_cannot_view_live_team_score_breakdown(self):
+        MapContestToTeam.objects.create(
+            contestid=self.contest.id, teamid=self.team.id
+        )
+        sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.PRESENTATION, field1=9.0,
+            isSubmitted=False,
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id, judgeid=self.judge.id,
+            scoresheetid=sheet.id, sheetType=ScoresheetEnum.PRESENTATION,
+        )
+        judge_user = User.objects.create_user(
+            username="live-breakdown-judge@example.com", password="password"
+        )
+        MapUserToRole.objects.create(
+            uuid=judge_user.id, role=MapUserToRole.RoleEnum.JUDGE,
+            relatedid=self.judge.id,
+        )
+        self.client.force_authenticate(user=judge_user)
+        judge_response = self.client.get(
+            reverse('get_score_sheets_by_team_id', args=[self.team.id])
+        )
+
+        coach = Coach.objects.create(first_name="Private", last_name="Coach")
+        MapCoachToTeam.objects.create(teamid=self.team.id, coachid=coach.id)
+        coach_user = User.objects.create_user(
+            username="live-breakdown-coach@example.com", password="password"
+        )
+        MapUserToRole.objects.create(
+            uuid=coach_user.id, role=MapUserToRole.RoleEnum.COACH,
+            relatedid=coach.id,
+        )
+        self.client.force_authenticate(user=coach_user)
+        coach_response = self.client.get(
+            reverse('get_score_sheets_by_team_id', args=[self.team.id])
+        )
+
+        self.assertEqual(judge_response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(coach_response.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.contest.results_published = True
+        self.contest.save(update_fields=["results_published"])
+        published_response = self.client.get(
+            reverse('get_score_sheets_by_team_id', args=[self.team.id])
+        )
+        self.assertEqual(published_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            published_response.data[str(ScoresheetEnum.PRESENTATION)]["1"],
+            [9.0],
+        )
 
     def test_get_scoresheet_details_for_contest(self):
         """Test getting scoresheet details for a contest"""

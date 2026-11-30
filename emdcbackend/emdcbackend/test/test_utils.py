@@ -2,6 +2,8 @@
 Unit tests for utility and helper functions
 """
 from django.test import TestCase
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.contrib.auth.models import User
 from ..views.tabulation import qdiv, sort_by_score_with_id_fallback
 from ..auth.password_utils import build_set_password_url
@@ -395,6 +397,41 @@ class ComputeTotalsForTeamTests(TestCase):
         # Presentation score is the submitted judge's rubric total.
         self.assertEqual(team.presentation_score, 50.0)
         self.assertEqual(team.preliminary_presentation_score, 50.0)
+
+    def test_compute_totals_batches_scoresheet_and_cluster_queries(self):
+        """Adding judges must not add one database lookup per scoresheet."""
+        from ..models import (
+            Judge, MapContestToTeam, MapJudgeToCluster,
+            MapScoresheetToTeamJudge, Scoresheet, ScoresheetEnum,
+        )
+        from ..views.tabulation import _compute_totals_for_team
+
+        team = Teams.objects.create(team_name="Batch Query Team")
+        MapContestToTeam.objects.create(contestid=self.contest.id, teamid=team.id)
+        for index in range(12):
+            judge = Judge.objects.create(
+                first_name=f"Batch {index}", last_name="Judge",
+                contestid=self.contest.id,
+            )
+            MapJudgeToCluster.objects.create(
+                judgeid=judge.id, clusterid=self.preliminary_cluster.id,
+                contestid=self.contest.id, presentation=True,
+            )
+            sheet = Scoresheet.objects.create(
+                sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=True,
+                **{f"field{number}": 1 for number in range(1, 9)},
+            )
+            MapScoresheetToTeamJudge.objects.create(
+                teamid=team.id, judgeid=judge.id, scoresheetid=sheet.id,
+                sheetType=ScoresheetEnum.PRESENTATION,
+            )
+
+        with CaptureQueriesContext(connection) as queries:
+            _compute_totals_for_team(team, self.contest.id)
+
+        self.assertLessEqual(len(queries), 8)
+        team.refresh_from_db()
+        self.assertEqual(team.presentation_score, 8)
     
     def test_compute_totals_with_penalties(self):
         """Test computing totals with penalty scoresheets"""
@@ -432,7 +469,7 @@ class ComputeTotalsForTeamTests(TestCase):
         penalty_sheet = Scoresheet.objects.create(
             sheetType=ScoresheetEnum.RUNPENALTIES,
             isSubmitted=True,
-            field1=5.0, field2=3.0, field3=0.0, field4=0.0, field5=0.0, field6=0.0, field7=0.0, field8=0.0,
+            field1=-6.0, field2=-5.0, field3=0.0, field4=0.0, field5=0.0, field6=0.0, field7=0.0, field8=0.0,
             field10=0.0, field11=0.0, field12=0.0, field13=0.0, field14=0.0, field15=0.0, field16=0.0, field17=0.0
         )
         MapScoresheetToTeamJudge.objects.create(
@@ -445,8 +482,8 @@ class ComputeTotalsForTeamTests(TestCase):
         _compute_totals_for_team(team)
         team.refresh_from_db()
         
-        # Penalties should be summed (not averaged) - field1 + field2 = 8.0
-        self.assertEqual(team.penalties_score, 8.0)
+        # Penalties should be summed (not averaged) - field1 + field2 = 11.0
+        self.assertEqual(team.penalties_score, 11.0)
     
     def test_compute_totals_championship_round(self):
         """Test computing totals for championship round"""

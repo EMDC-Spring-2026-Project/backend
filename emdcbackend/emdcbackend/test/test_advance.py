@@ -6,7 +6,8 @@ from datetime import date
 from unittest.mock import patch
 from ..models import (
     Contest, Teams, Judge, JudgeClusters, MapContestToTeam, MapContestToOrganizer,
-    MapUserToRole, Organizer, MapClusterToTeam, MapContestToCluster
+    MapUserToRole, Organizer, MapClusterToTeam, MapContestToCluster,
+    MapJudgeToCluster, MapScoresheetToTeamJudge, Scoresheet, ScoresheetEnum,
 )
 
 
@@ -199,9 +200,51 @@ class AdvanceAPITests(APITestCase):
         self.assertTrue(self.team.advanced_to_championship)
         self.assertEqual(response.data["message"], "Could not undo championship advancement. No changes were saved; please try again or contact support.")
 
-    @patch("emdcbackend.views.scoresheets.create_scoresheets_for_judges_in_cluster", side_effect=RuntimeError("scoresheet creation failed"))
-    def test_undo_rolls_back_when_preliminary_scoresheets_cannot_be_created(self, _create_sheets):
+    def test_undo_preserves_final_scores_and_original_preliminary_cluster(self):
+        second_preliminary_cluster = JudgeClusters.objects.create(
+            cluster_name="Second Preliminary Cluster", cluster_type="preliminary"
+        )
+        MapContestToCluster.objects.create(
+            contestid=self.contest.id, clusterid=second_preliminary_cluster.id
+        )
+        second_team = Teams.objects.create(
+            team_name="Second Team", advanced_to_championship=False,
+            redesign_score=77, preliminary_total_score=210,
+        )
+        MapContestToTeam.objects.create(
+            contestid=self.contest.id, teamid=second_team.id
+        )
+        MapClusterToTeam.objects.create(
+            clusterid=second_preliminary_cluster.id, teamid=second_team.id
+        )
+        MapClusterToTeam.objects.create(
+            clusterid=self.championship_cluster.id, teamid=self.team.id
+        )
+        MapClusterToTeam.objects.create(
+            clusterid=self.redesign_cluster.id, teamid=second_team.id
+        )
+        championship_judge = Judge.objects.create(
+            first_name="Final", last_name="Judge", phone_number="5551112222",
+            contestid=self.contest.id,
+        )
+        MapJudgeToCluster.objects.create(
+            judgeid=championship_judge.id,
+            clusterid=self.championship_cluster.id,
+            contestid=self.contest.id,
+            championship=True,
+        )
+        final_sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.CHAMPIONSHIP, isSubmitted=True,
+            **{f"field{number}": 1 for number in range(1, 9)},
+            **{f"field{number}": 1 for number in range(10, 18)},
+        )
+        final_mapping = MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id, judgeid=championship_judge.id,
+            scoresheetid=final_sheet.id, sheetType=ScoresheetEnum.CHAMPIONSHIP,
+        )
         self.team.advanced_to_championship = True
+        self.team.championship_score = 123
+        self.team.championship_rank = 2
         self.team.save()
 
         response = self.client.post(
@@ -210,9 +253,26 @@ class AdvanceAPITests(APITestCase):
             format="json",
         )
 
-        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.team.refresh_from_db()
-        self.assertTrue(self.team.advanced_to_championship)
+        second_team.refresh_from_db()
+        self.assertFalse(self.team.advanced_to_championship)
+        self.assertEqual(self.team.championship_score, 123)
+        self.assertEqual(self.team.championship_rank, 2)
+        self.assertEqual(second_team.redesign_score, 77)
+        self.assertTrue(Scoresheet.objects.filter(id=final_sheet.id).exists())
+        self.assertTrue(
+            MapScoresheetToTeamJudge.objects.filter(id=final_mapping.id).exists()
+        )
+        self.assertTrue(MapClusterToTeam.objects.filter(
+            clusterid=self.preliminary_cluster.id, teamid=self.team.id
+        ).exists())
+        self.assertTrue(MapClusterToTeam.objects.filter(
+            clusterid=second_preliminary_cluster.id, teamid=second_team.id
+        ).exists())
+        self.assertFalse(MapClusterToTeam.objects.filter(
+            clusterid=self.preliminary_cluster.id, teamid=second_team.id
+        ).exists())
 
     def test_undo_championship_advancement_missing_contestid(self):
         """Test undo_championship_advancement with missing contestid"""
