@@ -410,6 +410,21 @@ class Scoresheet(models.Model):
         # Validate stored field types and lengths for drafts as well as submits,
         # so bad numbers or oversized comments receive a validation response.
         self.clean_fields()
+        # Older single-team clients send penalty magnitudes as positive values.
+        # Canonical storage is always a deduction, regardless of client format.
+        if self.sheetType == ScoresheetEnum.RUNPENALTIES:
+            penalty_fields = (*range(1, 9), *range(10, 18))
+        elif self.sheetType == ScoresheetEnum.OTHERPENALTIES:
+            penalty_fields = range(1, 8)
+        elif self.sheetType == ScoresheetEnum.CHAMPIONSHIP:
+            penalty_fields = range(19, 43)
+        else:
+            penalty_fields = ()
+        for number in penalty_fields:
+            field = f"field{number}"
+            value = getattr(self, field)
+            if value is not None:
+                setattr(self, field, -abs(value))
         # Only run validation if the scoresheet is being submitted (not just saved as draft)
         if self.isSubmitted:
             self.clean()

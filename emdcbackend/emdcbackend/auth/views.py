@@ -90,16 +90,16 @@ def _increment_login_failure(key):
 
 def _invalid_login_response(request, username):
     for key in _login_attempt_keys(request, username):
-        _increment_login_failure(key)
+        failures = _increment_login_failure(key)
+        if key.startswith("login-fail:ip:") and failures == LOGIN_IP_FAILURE_LIMIT:
+            logger.warning("Repeated failed logins from one address; account-level throttles remain active")
     return JsonResponse({"detail": "Invalid credentials"}, status=401)
 
 
 def _login_is_limited(request, username):
-    user_key, ip_key = _login_attempt_keys(request, username)
-    return (
-        int(cache.get(user_key, 0)) >= LOGIN_FAILURE_LIMIT
-        or int(cache.get(ip_key, 0)) >= LOGIN_IP_FAILURE_LIMIT
-    )
+    user_key, _ = _login_attempt_keys(request, username)
+    # A venue's shared Wi-Fi address must not become a venue-wide lockout.
+    return int(cache.get(user_key, 0)) >= LOGIN_FAILURE_LIMIT
 
 
 
@@ -161,8 +161,8 @@ def login_view(request):
         }, status=403)
 
     dj_login(request, user)  # sets the Django session HttpOnly cookie
-    for key in _login_attempt_keys(request, username):
-        cache.delete(key)
+    user_key, _ = _login_attempt_keys(request, username)
+    cache.delete(user_key)
 
     return JsonResponse({"user": {"id": user.id, "username": user.username}, "role": role})
 

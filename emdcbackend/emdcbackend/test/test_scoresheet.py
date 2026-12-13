@@ -949,8 +949,8 @@ class ScoresheetAPITests(APITestCase):
         scoresheet.refresh_from_db()
         self.assertEqual(scoresheet.field1, 10.0)
         self.assertEqual(scoresheet.field2, 20.0)
-        self.assertEqual(scoresheet.field19, 35.0)
-        self.assertEqual(scoresheet.field26, 40.0)
+        self.assertEqual(scoresheet.field19, -35.0)
+        self.assertEqual(scoresheet.field26, -40.0)
 
     def test_update_scores_returns_not_found_for_missing_sheet(self):
         response = self.client.post(

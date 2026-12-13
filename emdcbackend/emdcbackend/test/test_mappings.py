@@ -236,6 +236,7 @@ class MappingAPITests(APITestCase):
         self.contest.save()
         self.team.total_score = 278.5
         self.team.save()
+        self.client.logout()
 
         response = self.client.get(
             reverse('get_teams_by_contest_id', args=[self.contest.id])
@@ -851,6 +852,67 @@ class MappingAPITests(APITestCase):
         url = reverse('score_sheets_by_judge', args=[self.judge.id])
         response = self.client.get(url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_judge_dashboard_loads_unanswered_sheets_without_changing_them(self):
+        MapClusterToTeam.objects.create(clusterid=self.cluster.id, teamid=self.team.id)
+        sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.id, judgeid=self.judge.id,
+            scoresheetid=sheet.id, sheetType=sheet.sheetType,
+        )
+        for name, args in (
+            ('score_sheets_by_judge', [self.judge.id]),
+            ('score_sheets_by_judge_and_cluster', [self.judge.id, self.cluster.id]),
+        ):
+            with self.subTest(endpoint=name):
+                response = self.client.get(reverse(name, args=args))
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                item = response.data['ScoreSheets'][0]
+                self.assertEqual(item['total'], 0)
+                self.assertIsNone(item['scoresheet']['field1'])
+        sheet.refresh_from_db()
+        self.assertIsNone(sheet.field1)
+        self.assertFalse(sheet.isSubmitted)
+
+    def test_judge_dashboard_totals_match_sheet_fields_on_both_endpoints(self):
+        MapClusterToTeam.objects.create(clusterid=self.cluster.id, teamid=self.team.id)
+        examples = (
+            (ScoresheetEnum.PRESENTATION, {'field1': 1.5, 'field8': 0}, 1.5),
+            (ScoresheetEnum.JOURNAL, {'field1': 1.5, 'field8': 0}, 1.5),
+            (ScoresheetEnum.MACHINEDESIGN, {'field1': 1.5, 'field8': 0}, 1.5),
+            (ScoresheetEnum.RUNPENALTIES, {'field1': -3, 'field10': -6}, -9),
+            (ScoresheetEnum.OTHERPENALTIES, {'field1': -5, 'field7': -10}, -15),
+            # Legacy data in the unused eighth redesign field must not count.
+            (ScoresheetEnum.REDESIGN, {'field1': 1, 'field7': 2, 'field8': 99}, 3),
+            (ScoresheetEnum.CHAMPIONSHIP, {
+                'field1': 2, 'field10': 3, 'field19': -5, 'field42': -3,
+                'field18': 'Presentation comment',
+            }, -3),
+        )
+        expected = {}
+        for sheet_type, fields, total in examples:
+            sheet = Scoresheet.objects.create(
+                sheetType=sheet_type, isSubmitted=False,
+                field9='Judge comment: not a score', **fields,
+            )
+            MapScoresheetToTeamJudge.objects.create(
+                teamid=self.team.id, judgeid=self.judge.id,
+                scoresheetid=sheet.id, sheetType=sheet_type,
+            )
+            expected[sheet.id] = total
+        for name, args in (
+            ('score_sheets_by_judge', [self.judge.id]),
+            ('score_sheets_by_judge_and_cluster', [self.judge.id, self.cluster.id]),
+        ):
+            with self.subTest(endpoint=name):
+                response = self.client.get(reverse(name, args=args))
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assertEqual({
+                    item['scoresheet']['id']: item['total']
+                    for item in response.data['ScoreSheets']
+                }, expected)
 
     def test_score_sheets_by_judge_and_cluster(self):
         MapJudgeToCluster.objects.create(judgeid=self.judge.id, clusterid=self.cluster.id)

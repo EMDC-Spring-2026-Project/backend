@@ -1,6 +1,9 @@
 """Shared rules for keeping in-progress contest results private."""
 
-from .models import Contest, MapContestToOrganizer, MapContestToTeam, MapUserToRole
+from .models import (
+    Contest, MapContestToOrganizer, MapContestToTeam, MapUserToRole,
+    MapScoresheetToTeamJudge,
+)
 
 
 TEAM_SCORE_FIELDS = (
@@ -63,5 +66,17 @@ def apply_team_result_visibility(user, team_data):
     team_id = team_data.get("id")
     if (team_id and not team_results_are_published(team_id)
             and not user_can_view_unpublished_team_results(user, team_id)):
-        return mask_team_results(team_data)
+        masked = mask_team_results(team_data)
+        judge_ids = MapUserToRole.objects.filter(
+            uuid=user.id, role=MapUserToRole.RoleEnum.JUDGE
+        ).values_list("relatedid", flat=True)
+        if MapScoresheetToTeamJudge.objects.filter(
+            teamid=team_id, judgeid__in=judge_ids
+        ).exists():
+            # Round assignment is operational information: the dashboard needs
+            # it to open championship scoring. Scores and ranks remain hidden.
+            masked["advanced_to_championship"] = team_data.get(
+                "advanced_to_championship", False
+            )
+        return masked
     return team_data
