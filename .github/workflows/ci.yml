@@ -6,6 +6,37 @@ on:
     branches: [main, develop]
 
 jobs:
+  recovery-drill:
+    name: Test PostgreSQL backup recovery and rollback
+    runs-on: ubuntu-latest
+    services:
+      recovery-db:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: temporary-test-only
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy recovery tools into the disposable database container
+        run: docker cp scripts/. "${{ job.services.recovery-db.id }}:/recovery"
+      - name: Verify backup contents and atomic rollback
+        run: >-
+          docker exec --user postgres -e EMDC_ISOLATED_RECOVERY_TEST=1
+          "${{ job.services.recovery-db.id }}"
+          sh /recovery/test_backup_restore_postgres.sh
+
+  backup-safety:
+    name: Check backup and restore safeguards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test recovery scripts without contacting a database
+        run: sh scripts/test_backup_restore.sh
+
   test:
     name: Run Tests
     runs-on: ubuntu-latest
