@@ -32,6 +32,24 @@ from ...views.contest_utils import judge_cluster_assignments_for_contest
 logger = logging.getLogger(__name__)
 
 
+def _dashboard_scoresheet_total(sheet):
+    """Summarize entered numbers without converting unanswered fields to zero."""
+    sheet_type = sheet['sheetType']
+    if sheet_type == ScoresheetEnum.RUNPENALTIES:
+        fields = (*range(1, 9), *range(10, 18))
+    elif sheet_type in (ScoresheetEnum.OTHERPENALTIES, ScoresheetEnum.REDESIGN):
+        fields = range(1, 8)
+    elif sheet_type == ScoresheetEnum.CHAMPIONSHIP:
+        # Fields 9 and 18 contain comments. Penalties are deductions, including
+        # legacy sheets that stored their magnitudes as positive numbers.
+        earned = sum(sheet.get(f'field{i}') or 0 for i in (*range(1, 9), *range(10, 18)))
+        penalties = sum(abs(sheet.get(f'field{i}') or 0) for i in range(19, 43))
+        return earned - penalties
+    else:
+        fields = range(1, 9)
+    return sum(sheet.get(f'field{i}') or 0 for i in fields)
+
+
 def _is_admin(user):
     return user.is_superuser or MapUserToRole.objects.filter(
         uuid=user.id, role=MapUserToRole.RoleEnum.ADMIN
@@ -207,26 +225,7 @@ def score_sheets_by_judge(request, judge_id):
             try:
                 score_sheet = Scoresheet.objects.get(id=mapping.scoresheetid)
                 serializer = ScoresheetSerializer(score_sheet).data
-                total_score = 0
-                if mapping.sheetType == 4:
-                    total_score = (serializer.get("field1") + serializer.get("field2") + serializer.get("field3") +
-                           serializer.get("field4") + serializer.get("field5") + serializer.get("field6") +
-                           serializer.get("field7") + serializer.get("field8") + serializer.get("field10") +
-                           serializer.get("field11") + serializer.get("field12") + serializer.get("field13") +
-                           serializer.get("field14") + serializer.get("field15") + serializer.get("field16") +
-                           serializer.get("field17"))
-                elif mapping.sheetType == 5:
-                    total_score = (serializer.get("field1") + serializer.get("field2") + serializer.get("field3") +
-                                   serializer.get("field4") + serializer.get("field5") + serializer.get("field6") +
-                                   serializer.get("field7"))
-                elif mapping.sheetType == 6:
-                    total_score = (serializer.get("field1") + serializer.get("field2") + serializer.get("field3") +
-                                   serializer.get("field4") + serializer.get("field5") + serializer.get("field6") +
-                                   serializer.get("field7"))
-                else:
-                    total_score = (serializer.get("field1")+serializer.get("field2")+serializer.get("field3")+
-                                  serializer.get("field4")+serializer.get("field5")+serializer.get("field6")+
-                                  serializer.get("field7")+serializer.get("field8"))
+                total_score = _dashboard_scoresheet_total(serializer)
                 results.append({
                     "mapping": {
                         "teamid": mapping.teamid,
@@ -294,21 +293,7 @@ def score_sheets_by_judge_and_cluster(request, judge_id, cluster_id):
             try:
                 score_sheet = Scoresheet.objects.get(id=mapping.scoresheetid)
                 serializer = ScoresheetSerializer(score_sheet).data
-                total_score = 0
-                if mapping.sheetType == 4:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0) + (serializer.get('field8', 0) or 0) + (serializer.get('field10', 0) or 0) + (serializer.get('field11', 0) or 0) + (serializer.get('field12', 0) or 0) + (serializer.get('field13', 0) or 0) + (serializer.get('field14', 0) or 0) + (serializer.get('field15', 0) or 0) + (serializer.get('field16', 0) or 0) + (serializer.get('field17', 0) or 0)
-                elif mapping.sheetType == 5:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0)
-                elif mapping.sheetType == 1:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0) + (serializer.get('field8', 0) or 0)
-                elif mapping.sheetType == 2:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0) + (serializer.get('field8', 0) or 0)
-                elif mapping.sheetType == 3:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0) + (serializer.get('field8', 0) or 0)
-                elif mapping.sheetType == 6:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0) + (serializer.get('field8', 0) or 0)
-                elif mapping.sheetType == 7:
-                    total_score = (serializer.get('field1', 0) or 0) + (serializer.get('field2', 0) or 0) + (serializer.get('field3', 0) or 0) + (serializer.get('field4', 0) or 0) + (serializer.get('field5', 0) or 0) + (serializer.get('field6', 0) or 0) + (serializer.get('field7', 0) or 0) + (serializer.get('field8', 0) or 0) + (serializer.get('field9', 0) or 0)
+                total_score = _dashboard_scoresheet_total(serializer)
                 
                 results.append({
                     "mapping": {

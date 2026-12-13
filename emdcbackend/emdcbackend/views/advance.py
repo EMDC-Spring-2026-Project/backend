@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from django.db import transaction
+from django.db.models import Q
 
 from ..models import (
     Teams,
@@ -48,6 +49,21 @@ def advance_to_championship(request):
         
         valid_championship_teams = [tid for tid in championship_team_ids if tid in contest_team_ids]
         non_championship_teams = [tid for tid in contest_team_ids if tid not in valid_championship_teams]
+
+        disqualified_team_ids = list(
+            Teams.objects.filter(id__in=valid_championship_teams)
+            .filter(Q(judge_disqualified=True) | Q(organizer_disqualified=True))
+            .values_list("id", flat=True)
+        )
+        if disqualified_team_ids:
+            return Response(
+                {
+                    "ok": False,
+                    "message": "Disqualified teams cannot advance to the championship round.",
+                    "team_ids": disqualified_team_ids,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
         contest_clusters = MapContestToCluster.objects.filter(contestid=contest_id)
         championship_cluster = None
@@ -291,31 +307,8 @@ def undo_championship_advancement(request):
         if redesign_cluster:
             MapClusterToTeam.objects.filter(clusterid=redesign_cluster.id).delete()
         
-        # 4.5. Delete championship/redesign scoresheets ONLY for teams in this contest
-        # This ensures we don't delete scoresheets from other contests
-        if championship_cluster:
-            # Get all judges in championship cluster
-            championship_judges = MapJudgeToCluster.objects.filter(clusterid=championship_cluster.id)
-            championship_judge_ids = [m.judgeid for m in championship_judges]
-            if championship_judge_ids:
-                # Only delete championship scoresheets (type 7) for teams in this contest
-                MapScoresheetToTeamJudge.objects.filter(
-                    judgeid__in=championship_judge_ids,
-                    teamid__in=contest_team_ids,
-                    sheetType=7  # championship
-                ).delete()
-        
-        if redesign_cluster:
-            # Get all judges in redesign cluster
-            redesign_judges = MapJudgeToCluster.objects.filter(clusterid=redesign_cluster.id)
-            redesign_judge_ids = [m.judgeid for m in redesign_judges]
-            if redesign_judge_ids:
-                # Only delete redesign scoresheets (type 6) for teams in this contest
-                MapScoresheetToTeamJudge.objects.filter(
-                    judgeid__in=redesign_judge_ids,
-                    teamid__in=contest_team_ids,
-                    sheetType=6  # redesign
-                ).delete()
+        # Preserve championship/redesign scoresheets. Undo changes which round is
+        # active; it must not erase judges' saved or submitted work.
         
         # 5. Restore preliminary scores and reset team flags
         for team_id in contest_team_ids:
@@ -328,41 +321,18 @@ def undo_championship_advancement(request):
                 team.penalties_score = team.preliminary_penalties_score
                 team.total_score = team.preliminary_total_score
                 
-                # Reset championship/redesign scores
-                team.redesign_score = 0.0
-                team.championship_score = 0.0
+                # Keep final-round totals and ranks as historical data. They are
+                # hidden while the team is back in the preliminary round and can
+                # be reused/recomputed if advancement is restored.
                 team.advanced_to_championship = False
-                team.championship_rank = None
                 
                 team.save()
             except Teams.DoesNotExist:
                 continue
         
-        # 6. Move teams back to original preliminary clusters (if any exist)
-        preliminary_clusters = []
-        for cc in contest_clusters:
-            try:
-                cluster = JudgeClusters.objects.get(id=cc.clusterid)
-                cluster_type = getattr(cluster, 'cluster_type', None)
-                if cluster_type == 'preliminary' or cluster_type is None or cluster_type == 'NO_TYPE_FIELD':
-                    preliminary_clusters.append(cluster)
-            except JudgeClusters.DoesNotExist:
-                continue
-        
-        if preliminary_clusters:
-            # Assign teams to the first preliminary cluster found
-            main_cluster = preliminary_clusters[0]
-            for team_id in contest_team_ids:
-                # Check if mapping already exists to avoid duplicates
-                if not MapClusterToTeam.objects.filter(clusterid=main_cluster.id, teamid=team_id).exists():
-                    MapClusterToTeam.objects.create(clusterid=main_cluster.id, teamid=team_id)
-            
-            # Recreate preliminary scoresheets if they don't exist
-            #  Only creates scoresheets for judges who are already in preliminary clusters
-            # Judges who were ONLY in championship/redesign clusters will not get preliminary scoresheets
-            # and will see nothing on their dashboard 
-            from .scoresheets import create_scoresheets_for_judges_in_cluster
-            create_scoresheets_for_judges_in_cluster(main_cluster.id)
+        # The advancement operation never removes preliminary cluster mappings
+        # or preliminary scoresheets, so there is nothing to rebuild here. In
+        # particular, do not put every team into an arbitrary first cluster.
         
         # 7. Reset judge championship/redesign flags for this contest's clusters
       

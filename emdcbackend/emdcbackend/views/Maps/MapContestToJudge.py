@@ -14,6 +14,7 @@ from django.shortcuts import get_object_or_404
 
 from ...models import MapContestToJudge, Judge, Contest, MapContestToCluster, MapContestToOrganizer, MapJudgeToCluster, MapUserToRole
 from ...serializers import MapContestToJudgeSerializer, ContestSerializer, JudgeSerializer
+from ...judge_visibility import apply_judge_contact_visibility
 from ...views.contest_utils import judge_cluster_assignments_for_contest
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,11 @@ def get_all_judges_by_contest_id(request, contest_id):
     # Get the judge objects
     judges = Judge.objects.filter(id__in=judge_ids).distinct()
     serializer = JudgeSerializer(judges, many=True)
-    return Response({"Judges": serializer.data}, status=status.HTTP_200_OK)
+    judge_data = [
+        apply_judge_contact_visibility(request.user, row)
+        for row in serializer.data
+    ]
+    return Response({"Judges": judge_data}, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])

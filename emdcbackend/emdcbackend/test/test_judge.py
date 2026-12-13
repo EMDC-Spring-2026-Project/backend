@@ -142,6 +142,44 @@ class JudgeAPITests(APITestCase):
         self.assertEqual(detail_response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(list_response.status_code, status.HTTP_403_FORBIDDEN)
 
+    def test_judge_phone_is_private_except_for_self_and_contest_staff(self):
+        judge = Judge.objects.create(
+            first_name="Private", last_name="Phone",
+            phone_number="5551234567", contestid=self.contest.id,
+        )
+        MapContestToJudge.objects.create(
+            contestid=self.contest.id, judgeid=judge.id
+        )
+        unrelated_user = User.objects.create_user(
+            username="unrelated-directory@example.com", password="password"
+        )
+        self.client.force_authenticate(user=unrelated_user)
+
+        detail_response = self.client.get(
+            reverse('judge_by_id', args=[judge.id])
+        )
+        list_response = self.client.get(reverse('get_all_judges'))
+
+        self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("phone_number", detail_response.data["Judge"])
+        listed_judge = next(
+            row for row in list_response.data["Judges"] if row["id"] == judge.id
+        )
+        self.assertNotIn("phone_number", listed_judge)
+
+        judge_user = User.objects.create_user(
+            username="private-phone-judge@example.com", password="password"
+        )
+        MapUserToRole.objects.create(
+            uuid=judge_user.id, role=MapUserToRole.RoleEnum.JUDGE,
+            relatedid=judge.id,
+        )
+        self.client.force_authenticate(user=judge_user)
+        self_response = self.client.get(reverse('judge_by_id', args=[judge.id]))
+        self.assertEqual(
+            self_response.data["Judge"]["phone_number"], "5551234567"
+        )
+
     def test_create_judge(self):
         url = reverse('create_judge')
         data = {
@@ -447,9 +485,65 @@ class JudgeAPITests(APITestCase):
         url = reverse('judge_disqualify_team')
         data = {"teamid": team.id, "judge_disqualified": True}
         response = self.client.post(url, data, format='json')
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED, response.data)
+        team.refresh_from_db()
+        self.assertFalse(team.judge_disqualified)
+
+        confirming_judge = Judge.objects.create(
+            first_name="Second",
+            last_name="Judge",
+            phone_number="1234567891",
+            contestid=self.contest.id,
+            presentation=True,
+        )
+        confirming_user = User.objects.create_user(
+            username="confirming-judge@example.com",
+            password="testpassword",
+        )
+        MapUserToRole.objects.create(
+            uuid=confirming_user.id,
+            role=MapUserToRole.RoleEnum.JUDGE,
+            relatedid=confirming_judge.id,
+        )
+        MapContestToJudge.objects.create(
+            contestid=self.contest.id,
+            judgeid=confirming_judge.id,
+        )
+        confirming_sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.PRESENTATION,
+            isSubmitted=False,
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=team.id,
+            judgeid=confirming_judge.id,
+            scoresheetid=confirming_sheet.id,
+            sheetType=ScoresheetEnum.PRESENTATION,
+        )
+        self.client.force_authenticate(user=confirming_user)
+        response = self.client.post(url, data, format='json')
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         team.refresh_from_db()
         self.assertTrue(team.judge_disqualified)
+
+        for contest_state in (
+            {"is_open": True, "results_published": True},
+            {"is_open": False, "results_published": False},
+        ):
+            with self.subTest(**contest_state):
+                Contest.objects.filter(id=self.contest.id).update(**contest_state)
+                response = self.client.post(
+                    url,
+                    {"teamid": team.id, "judge_disqualified": False},
+                    format='json',
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_409_CONFLICT,
+                    response.data,
+                )
+                team.refresh_from_db()
+                self.assertTrue(team.judge_disqualified)
 
     def test_unassigned_user_cannot_disqualify_team(self):
         team = Teams.objects.create(team_name="Protected Team")
@@ -529,9 +623,9 @@ class JudgeAPITests(APITestCase):
             {"teamid": team.id, "judge_disqualified": "false"},
         )
 
-        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED, response.data)
         team.refresh_from_db()
-        self.assertFalse(team.judge_disqualified)
+        self.assertTrue(team.judge_disqualified)
 
     def test_judge_disqualification_preserves_scores_for_review(self):
         team = Teams.objects.create(
@@ -571,10 +665,10 @@ class JudgeAPITests(APITestCase):
             format='json',
         )
 
-        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED, response.data)
         team.refresh_from_db()
         scoresheet.refresh_from_db()
-        self.assertTrue(team.judge_disqualified)
+        self.assertFalse(team.judge_disqualified)
         self.assertEqual(team.team_rank, 3)
         self.assertEqual(team.cluster_rank, 2)
         self.assertFalse(scoresheet.isSubmitted)
