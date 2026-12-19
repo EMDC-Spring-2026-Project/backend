@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: emdc-check-1218-hn
+    runtime: docker
+    plan: free
+    region: oregon
+    branch: staging/free-check-1218-hn
+    autoDeployTrigger: "off"
+    healthCheckPath: /ready
+    envVars:
+      - key: STAGE_POSTGRES
+        fromDatabase:
+          name: emdc-check-1218-pg
+          property: connectionString
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: EMDC_THREADS
+        value: "6"
+databases:
+  - name: emdc-check-1218-pg
+    plan: free
+    region: oregon
+    databaseName: emdc_probe_1218
+    user: emdc_probe_1218
+    ipAllowList: []
