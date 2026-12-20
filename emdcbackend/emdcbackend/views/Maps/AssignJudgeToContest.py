@@ -21,6 +21,7 @@ from django.shortcuts import get_object_or_404
 
 from ...models import MapContestToJudge, Judge, Contest, MapJudgeToCluster, MapContestToTeam, MapContestToCluster, MapContestToOrganizer, MapScoresheetToTeamJudge, Scoresheet, MapClusterToTeam, MapUserToRole
 from ...serializers import JudgeSerializer
+from ...judge_visibility import apply_judge_contact_visibility
 from .MapContestToJudge import create_contest_to_judge_map
 from ...views.Maps.MapClusterToJudge import map_cluster_to_judge
 from ..judge import sync_judge_sheet_flags
@@ -319,7 +320,9 @@ def get_judge_contests(request, judge_id):
         contest_serializer = ContestSerializer(contests, many=True)
         
         return Response({
-            "judge": judge_serializer.data,
+            "judge": apply_judge_contact_visibility(
+                request.user, judge_serializer.data
+            ),
             "contests": contest_serializer.data
         }, status=status.HTTP_200_OK)
         

@@ -8,6 +8,15 @@ emdcbackend/.env
 emdcbackend/.env.local
 emdcbackend/.local.env
 
+# Database exports can contain private participant data and password hashes.
+*.dump
+*.sql
+*.sql.gz
+*datadump*.json
+*appdata*.json
+*users*.json
+*whole*.json
+
 # Python cache files
 __pycache__/
 *.pyc
