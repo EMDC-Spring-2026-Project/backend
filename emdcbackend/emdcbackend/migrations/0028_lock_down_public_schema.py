@@ -9,7 +9,7 @@ def lock_down(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("emdcbackend", "0024_contest_results_published"),
+        ("emdcbackend", "0027_mapping_unique_constraints"),
     ]
 
     operations = [
