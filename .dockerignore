@@ -22,3 +22,21 @@ dist/
 build/
 *.egg-info/
 
+# Runtime credentials must be supplied by the host, never baked into an image.
+**/.env
+**/.env.*
+**/*.env
+**/*.env.*
+
+# Private exports and recovery archives are not application source.
+**/backups/
+**/*.dump
+**/*.sql
+**/*.sql.gz
+**/*.sha256
+**/appdata.json
+**/datadump.json
+**/dump.json
+**/users.json
+**/whole.json
+

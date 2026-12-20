@@ -29,7 +29,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # System deps for psycopg
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential libpq-dev \
+    build-essential libpq-dev postgresql-client \
  && rm -rf /var/lib/apt/lists/*
 
 # Workdir is where manage.py will be
@@ -49,7 +49,9 @@ COPY emdcbackend /backend
 
 # Copy admin creation script
 COPY scripts/create_admin.sh /create_admin.sh
-RUN chmod +x /create_admin.sh
+COPY scripts/backup_database.sh /backup_database.sh
+COPY scripts/restore_database.sh /restore_database.sh
+RUN chmod +x /create_admin.sh /backup_database.sh /restore_database.sh
 
 # Create entrypoint script for migrations and optional admin creation
 RUN echo '#!/bin/bash' > /entrypoint.sh && \
@@ -73,7 +75,19 @@ RUN echo '#!/bin/bash' > /entrypoint.sh && \
     echo 'exec "$@"' >> /entrypoint.sh && \
     chmod +x /entrypoint.sh
 
+# The application process does not need root privileges. Keeping the source and
+# startup scripts owned by a dedicated account limits the impact of a breach.
+RUN addgroup --system emdc && \
+    adduser --system --ingroup emdc --home /home/emdc emdc && \
+    mkdir -p /backups && \
+    chown -R emdc:emdc /backend /backups /entrypoint.sh /create_admin.sh \
+        /backup_database.sh /restore_database.sh
+
 EXPOSE 7004
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python", "-c", "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE','emdcbackend.settings'); import django; django.setup(); from django.db import connection; connection.ensure_connection()"]
+
+USER emdc
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:7004 --workers ${WEB_CONCURRENCY:-3} --access-logfile - --error-logfile - emdcbackend.wsgi:application"]

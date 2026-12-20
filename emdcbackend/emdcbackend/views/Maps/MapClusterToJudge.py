@@ -14,6 +14,7 @@ from django.shortcuts import get_object_or_404
 from ...models import JudgeClusters, Judge, MapJudgeToCluster, MapContestToCluster, MapContestToOrganizer, MapScoresheetToTeamJudge, Scoresheet, MapClusterToTeam, MapUserToRole
 from django.db import transaction
 from ...serializers import JudgeClustersSerializer, JudgeSerializer, ClusterToJudgeSerializer
+from ...judge_visibility import apply_judge_contact_visibility
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,10 @@ def judges_by_cluster_id(request, cluster_id):
     judges = Judge.objects.filter(id__in=judge_ids)
 
     serializer = JudgeSerializer(judges, many=True)
-    judge_data = serializer.data
+    judge_data = [
+        apply_judge_contact_visibility(request.user, row)
+        for row in serializer.data
+    ]
 
     assignment_map = {assignment.judgeid: assignment for assignment in mappings}
 

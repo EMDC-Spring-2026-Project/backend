@@ -11,10 +11,11 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from django.shortcuts import get_object_or_404
 from ...models import (
-    MapCoachToTeam, Coach, Teams, MapUserToRole, Contest, MapContestToTeam,
+    MapCoachToTeam, Coach, Teams, MapUserToRole, MapContestToTeam,
     MapContestToOrganizer,
 )
 from ...serializers import CoachToTeamSerializer, CoachSerializer, TeamSerializer
+from ...score_visibility import apply_team_result_visibility
 
 
 def _can_manage_team(user, team_id):
@@ -65,42 +66,10 @@ def teams_by_coach_id(request, coach_id):
     team_ids = mappings.values_list('teamid', flat=True)
     teams = Teams.objects.filter(id__in=team_ids).order_by('-id')
 
-    # A team may be linked to multiple contests. Since its score fields are
-    # shared, hide them until every linked contest has finished and tabulated.
-    team_contest_ids = {}
-    for team_id, contest_id in MapContestToTeam.objects.filter(
-        teamid__in=team_ids
-    ).values_list("teamid", "contestid"):
-        team_contest_ids.setdefault(team_id, set()).add(contest_id)
-    contest_ids = {
-        contest_id
-        for linked_contests in team_contest_ids.values()
-        for contest_id in linked_contests
-    }
-    contests_by_id = Contest.objects.in_bulk(contest_ids)
-    
     team_data = []
     for team in teams:
         team_dict = TeamSerializer(instance=team).data
-        linked_contests = (
-            contests_by_id[contest_id]
-            for contest_id in team_contest_ids.get(team.id, set())
-            if contest_id in contests_by_id
-        )
-        if any(
-            not contest.results_published
-            for contest in linked_contests
-        ):
-            # Clear all score fields until no linked contest is still active.
-            team_dict['journal_score'] = 0
-            team_dict['presentation_score'] = 0
-            team_dict['machinedesign_score'] = 0
-            team_dict['penalties_score'] = 0
-            team_dict['redesign_score'] = 0
-            team_dict['championship_score'] = 0
-            team_dict['total_score'] = 0
-            team_dict['team_rank'] = None
-        team_data.append(team_dict)
+        team_data.append(apply_team_result_visibility(request.user, team_dict))
     
     return Response({"Teams": team_data}, status=status.HTTP_200_OK)
 

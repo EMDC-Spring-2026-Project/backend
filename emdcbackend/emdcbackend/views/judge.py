@@ -19,11 +19,13 @@ from .Maps.MapClusterToJudge import map_cluster_to_judge, delete_cluster_judge_m
 from .scoresheets import create_sheets_for_teams_in_cluster, delete_sheets_for_teams_in_cluster
 from ..auth.views import create_user
 from ..models import (
-    Judge, Scoresheet, MapScoresheetToTeamJudge, MapJudgeToCluster,
+    Contest, Judge, JudgeDisqualificationVote, Scoresheet,
+    MapScoresheetToTeamJudge, MapJudgeToCluster,
     Teams, MapContestToJudge, MapContestToOrganizer, MapUserToRole, JudgeClusters,
     MapContestToCluster, MapContestToTeam, MapClusterToTeam,
 )
 from ..serializers import JudgeSerializer
+from ..judge_visibility import apply_judge_contact_visibility
 from ..auth.serializers import UserSerializer
 
 logger = logging.getLogger(__name__)
@@ -101,7 +103,8 @@ def _validate_cluster_for_contest(user, contest_id, cluster_id):
 def judge_by_id(request, judge_id):
     judge = get_object_or_404(Judge, id=judge_id)
     serializer = JudgeSerializer(instance=judge)
-    return Response({"Judge": serializer.data}, status=status.HTTP_200_OK)
+    judge_data = apply_judge_contact_visibility(request.user, serializer.data)
+    return Response({"Judge": judge_data}, status=status.HTTP_200_OK)
 
 
 # Create Judge API View
@@ -668,14 +671,19 @@ def judge_disqualify_team(request):
     team_contest_ids = set(MapContestToTeam.objects.filter(
         teamid=team.id
     ).values_list("contestid", flat=True))
-    judge_contest_ids = set(MapContestToJudge.objects.filter(
-        judgeid__in=judge_ids
-    ).values_list("contestid", flat=True))
-    is_assigned_judge = (
-        has_team_assignment
-        and bool(team_contest_ids)
-        and team_contest_ids.issubset(judge_contest_ids)
-    )
+    eligible_judge_ids = []
+    if has_team_assignment and team_contest_ids:
+        for judge_id in judge_ids:
+            has_assignment = MapScoresheetToTeamJudge.objects.filter(
+                teamid=team.id,
+                judgeid=judge_id,
+            ).exists()
+            assigned_contests = set(MapContestToJudge.objects.filter(
+                judgeid=judge_id,
+            ).values_list("contestid", flat=True))
+            if has_assignment and team_contest_ids.issubset(assigned_contests):
+                eligible_judge_ids.append(judge_id)
+    is_assigned_judge = bool(eligible_judge_ids)
     if not is_assigned_judge:
         return Response({"detail": "You are not allowed to disqualify this team."}, status=status.HTTP_403_FORBIDDEN)
     disqualified = request.data["judge_disqualified"]
@@ -692,10 +700,67 @@ def judge_disqualify_team(request):
             {"detail": "judge_disqualified must be true or false."},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    if Contest.objects.filter(
+        id__in=team_contest_ids,
+        results_published=True,
+    ).exists() or Contest.objects.filter(
+        id__in=team_contest_ids,
+        is_open=False,
+    ).exists():
+        return Response(
+            {
+                "detail": (
+                    "A judge cannot change disqualification after scoring "
+                    "closes or results are published."
+                )
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
     with transaction.atomic():
+        team = Teams.objects.select_for_update().get(id=team.id)
+        current_judge_id = eligible_judge_ids[0]
+        JudgeDisqualificationVote.objects.update_or_create(
+            teamid=team.id,
+            judgeid=current_judge_id,
+            defaults={"judge_disqualified": disqualified},
+        )
+
+        confirming_vote = None
+        candidate_votes = JudgeDisqualificationVote.objects.filter(
+            teamid=team.id,
+            judge_disqualified=disqualified,
+        ).exclude(judgeid__in=eligible_judge_ids)
+        for vote in candidate_votes:
+            has_assignment = MapScoresheetToTeamJudge.objects.filter(
+                teamid=team.id,
+                judgeid=vote.judgeid,
+            ).exists()
+            assigned_contests = set(MapContestToJudge.objects.filter(
+                judgeid=vote.judgeid,
+            ).values_list("contestid", flat=True))
+            if has_assignment and team_contest_ids.issubset(assigned_contests):
+                confirming_vote = vote
+                break
+
+        if confirming_vote is None:
+            return Response(
+                {
+                    "confirmed": False,
+                    "detail": "Waiting for confirmation from another assigned judge.",
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
         team.judge_disqualified = disqualified
-        team.save()
-    return Response(status=status.HTTP_200_OK)
+        team.save(update_fields=["judge_disqualified"])
+        JudgeDisqualificationVote.objects.filter(teamid=team.id).delete()
+    return Response(
+        {
+            "confirmed": True,
+            "detail": "The disqualification decision was confirmed by two judges.",
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 def sync_judge_sheet_flags(judge_id):
@@ -724,7 +789,11 @@ def get_all_judges(request):
     try:
         judges = Judge.objects.all()
         serializer = JudgeSerializer(judges, many=True)
-        return Response({"Judges": serializer.data}, status=status.HTTP_200_OK)
+        judge_data = [
+            apply_judge_contact_visibility(request.user, row)
+            for row in serializer.data
+        ]
+        return Response({"Judges": judge_data}, status=status.HTTP_200_OK)
     except Exception:
         logger.exception("Unexpected error while loading judges")
         return Response(
