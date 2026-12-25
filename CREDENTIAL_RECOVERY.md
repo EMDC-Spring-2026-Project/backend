@@ -5,6 +5,12 @@ password hashes or credentials from existing Git history and repository copies.
 The new image exclusions also prevent environment files and database archives
 from being included in future image builds.
 
+Run `python scripts/check_private_files.py` from the repository root after
+staging changes. The same filename check runs in CI. It does not inspect
+file contents or old commits and cannot establish that credentials have
+been rotated. Keep operational settings, including `backup.env`, outside
+the repository.
+
 Before deployment, coordinate these steps with the account and hosting owners:
 
 1. Identify which exported users and credentials still exist in the live system.

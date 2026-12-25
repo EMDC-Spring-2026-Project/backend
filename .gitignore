@@ -4,6 +4,26 @@
 .env.development
 .local.env
 *.env
+*.env.*
+!*.env.example
+!*.env.sample
+backups/
+*.backup
+*.sqlite
+*.sqlite3
+*.key
+*.p12
+*.pfx
+*.pem
+*.sql.*
+*.dump.*
+*.backup.*
+*.sqlite.*
+*.sqlite3.*
+*appdata*.json.*
+*dump*.json*
+*users*.json.*
+*whole*.json.*
 emdcbackend/.env
 emdcbackend/.env.local
 emdcbackend/.local.env
@@ -11,7 +31,6 @@ emdcbackend/.local.env
 # Database exports can contain private participant data and password hashes.
 *.dump
 *.sql
-*.sql.gz
 *datadump*.json
 *appdata*.json
 *users*.json

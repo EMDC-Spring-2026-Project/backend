@@ -36,6 +36,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test recovery scripts without contacting a database
         run: sh scripts/test_backup_restore.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test backup monitoring and repository safeguards
+        run: python -m unittest discover -s scripts -p 'test_*.py'
 
   test:
     name: Run Tests
@@ -60,15 +65,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Reject private database exports
-        shell: bash
-        run: |
-          tracked_exports="$(git ls-files | grep -Ei '(^|/)(users|appdata|datadump|dump|whole)[^/]*\.json$|\.(sql|dump)(\.gz)?$' || true)"
-          if [ -n "$tracked_exports" ]; then
-            echo "Private database export files must not be committed:"
-            echo "$tracked_exports"
-            exit 1
-          fi
+      - name: Reject private database exports and settings
+        run: python3 scripts/check_private_files.py
 
       - name: Set up Python
         uses: actions/setup-python@v5

@@ -31,12 +31,24 @@ build/
 # Private exports and recovery archives are not application source.
 **/backups/
 **/*.dump
+**/*.dump.gz
+**/*.backup
+**/*.sqlite
+**/*.sqlite3
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
 **/*.sql
 **/*.sql.gz
 **/*.sha256
-**/appdata.json
-**/datadump.json
-**/dump.json
-**/users.json
-**/whole.json
+**/*appdata*.json*
+**/*dump*.json*
+**/*users*.json*
+**/*whole*.json*
+**/*.dump.*
+**/*.sql.*
+**/*.backup.*
+**/*.sqlite.*
+**/*.sqlite3.*
 
