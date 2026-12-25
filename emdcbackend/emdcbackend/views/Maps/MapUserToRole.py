@@ -184,6 +184,7 @@ def get_role(user_id):
         roleSerializer = CoachSerializer(instance=coach)
         return {"user_type": mapping.role, "user": roleSerializer.data}
 
+@transaction.atomic
 def create_user_role_map(mapData):
     # Check for existing mapping with same user and role
     existing_mapping = MapUserToRole.objects.filter(
@@ -197,18 +198,13 @@ def create_user_role_map(mapData):
         serializer = MapUserToRoleSerializer(existing_mapping)
         return serializer.data
     
-    # Check if user has any other role mappings and clean them up
-    # Users can only have one role, so we delete other mappings
-    other_mappings = MapUserToRole.objects.filter(uuid=mapData.get("uuid"))
-    if other_mappings.exists():
-        other_mappings.delete()
-
+    # A rejected replacement must leave the current role intact.
     serializer = MapUserToRoleSerializer(data=mapData)
-    if serializer.is_valid():
-        serializer.save()
-        return serializer.data
+    serializer.is_valid(raise_exception=True)
+    MapUserToRole.objects.filter(uuid=serializer.validated_data["uuid"]).delete()
+    serializer.save()
+    return serializer.data
 
-    raise ValidationError(serializer.errors)
 
 def get_role_mapping(uuid):
     existing_mapping = MapUserToRole.objects.filter(uuid=uuid).first()

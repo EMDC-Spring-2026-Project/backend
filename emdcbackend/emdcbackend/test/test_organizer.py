@@ -2,7 +2,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 from django.urls import reverse
 from ..models import (
-    Admin, Organizer, MapUserToRole, Contest, Teams, MapContestToOrganizer,
+    Admin, Judge, Organizer, MapUserToRole, Contest, Teams, MapContestToOrganizer,
     MapContestToTeam, MapScoresheetToTeamJudge, Scoresheet, ScoresheetEnum,
 )
 from django.contrib.auth import get_user_model
@@ -254,14 +254,19 @@ class OrganizerAPITests(APITestCase):
         scoresheet = Scoresheet.objects.create(
             sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False
         )
+        judge = Judge.objects.create(first_name="Test", last_name="Judge", contestid=contest.pk)
+        second = Judge.objects.create(first_name="Second", last_name="Judge", contestid=contest.pk)
         MapScoresheetToTeamJudge.objects.create(
-            teamid=team.id, judgeid=1, scoresheetid=scoresheet.id,
+            teamid=team.id, judgeid=judge.pk, scoresheetid=scoresheet.id,
             sheetType=ScoresheetEnum.PRESENTATION,
         )
-        MapScoresheetToTeamJudge.objects.create(
-            teamid=team.id, judgeid=2, scoresheetid=999999,
+        # Reproduce a legacy orphan inside the transaction. New orphaned
+        # mappings cannot survive the database's deferred commit check.
+        stale = MapScoresheetToTeamJudge.objects.create(
+            teamid=team.id, judgeid=second.pk, scoresheetid=999999,
             sheetType=ScoresheetEnum.PRESENTATION,
         )
+        self.addCleanup(stale.delete)
 
         response = self.client.post(
             reverse('organizer_disqualify_team'),

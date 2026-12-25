@@ -11,6 +11,55 @@ A comprehensive Django REST Framework backend for the Engineering Machine Design
 - **Authentication**: Session-cookie authentication with CSRF protection with password reset/set functionality
 - **Shared Passwords**: Support for shared passwords for Organizer and Judge roles
 
+## Electronic steps and scoresheet assignments
+
+For [backend #28](https://github.com/EMDC-Spring-2026-Project/backend/issues/28)
+and [frontend #19](https://github.com/EMDC-Spring-2026-Project/frontend/issues/19),
+judges count **extra** electronic steps after the two allowed. Send points
+as `-10 * max(0, total_steps - 2)`. Three total steps mean `-10` and four
+mean `-20`. The API also accepts positive magnitudes and stores deductions
+as negative numbers. Omit the field to preserve it on edit or send zero to clear it.
+
+| Scoresheet | Field in edits and sheet responses | Team and contest breakdown |
+| --- | --- | --- |
+| General penalties (5) | `field8` | `["5"]["8"]` |
+| Championship (7) | `field43` | `["7"]["field43"]` |
+
+Migration 0029 adds a nullable championship field. Missing entries count as
+zero. Run penalties stay in fields 26–42. A team's championship score uses
+the championship penalty only. The preliminary deduction stays in the preliminary total.
+
+## Contest records and migration checks
+
+Migrations 0030 and 0031 add 38 foreign keys for
+[backend #24](https://github.com/EMDC-Spring-2026-Project/backend/issues/24).
+PostgreSQL checks new references at commit, including each assignment's
+scoresheet type. Historical records stay in place for review. Correction
+audit IDs remain historical snapshots. An award with team ID 0 is unassigned.
+
+1. Verify a backup and rehearse on an isolated copy first. Schedule a quiet
+   window because 0031 adds stored columns to roles and awards and can lock
+   those tables. Run the following commands from the directory with `manage.py`.
+2. After migration, run the read-only audit. A nonzero exit means a constraint
+   is missing or a record needs review. Check the sample IDs against the
+   backup and resolve any discrepancies before proceeding.
+
+```sh
+python manage.py migrate
+python manage.py check_contest_links
+```
+
+3. Once the audit passes, run `python manage.py check_contest_links --validate`
+   to repeat the checks and mark historical references validated in PostgreSQL.
+   This can scan large tables. For scoresheet assignments alone, use
+   `python manage.py check_score_assignments`.
+
+Only mapping rows and pending disqualification votes follow deleted parents
+automatically. The API keeps shared judges and teams, clears removed award
+winners and rejects deletion that would discard ballots or votes. Before
+reversing 0031, review judges with a null contest ID and restore a verified
+contest assignment for each. The older schema requires one.
+
 ## Prerequisites
 
 - Python 3.12+ (matching the Docker image)
@@ -172,7 +221,63 @@ Note: the current Flake8, Black, and isort jobs report findings but are configur
 
 ## Testing
 
-The project includes automated test coverage (493 tests passed locally on October 28, 2026) covering:
+### Concurrent scoring rehearsal
+
+For [backend #5](https://github.com/EMDC-Spring-2026-Project/backend/issues/5),
+run these commands from the backend root with Docker and Python available.
+The rehearsal expects local copies of the backend image and `postgres:16`.
+
+```sh
+docker build -t emdc-judge-burst:local .
+python scripts/rehearse_submissions.py
+python scripts/rehearse_submissions.py --limited --threads 1
+```
+
+Each run starts one Gunicorn worker, a new memory-backed PostgreSQL database
+limited to 20 connections, and a separate traffic driver. They share an isolated
+network with no published ports. The script mounts the current Django source
+read-only, uses fresh test credentials and stops the containers afterward.
+No external URL or existing database is accepted.
+
+The default uses four threads without a CPU cap. `--limited` caps the web
+container alone at 0.1 CPU and 512 MiB. Use the same thread count and limits
+when comparing code changes. These settings are local stress scenarios.
+Actual hosting, network delays, sign-in and browser rendering need separate checks.
+
+Twenty-four judges with pre-created sessions submit six presentation sheets
+each while 100 anonymous viewers request the team list of an unpublished
+contest for 25 seconds, pausing a second between requests. Viewer counts
+therefore increase when responses get faster. The script reports p95 response
+times and samples database connections including the observer. It checks
+each saved value, team total and rank, and rejects any failed request.
+
+The ranking worker groups saves for 0.75 seconds before each calculation.
+Requests acknowledge the database save first, so intermediate totals can lag.
+The queue lives in each worker process. Keep the final recalculation at contest
+close. Django reuses connections for up to 60 seconds by default. Set
+`EMDC_DB_CONN_MAX_AGE=0` to disable reuse. Budget one connection per request
+thread plus a ranking connection per worker and reserve capacity for other jobs.
+
+#### Local measurements for the issue branch
+
+| Web server, one worker | Earlier submit p95 | Updated submit p95 | Updated viewer p95 |
+| --- | ---: | ---: | ---: |
+| Four threads, no cap | 6.23 s | 0.35, 0.33, 0.26 s | 0.02, 0.03, 0.03 s |
+| Four threads, capped | 9.40 s | 6.10 s | 5.80 s |
+| One thread, capped | 6.60 s | 3.10, 3.10 s | 2.89, 3.00 s |
+
+Each entry is a separate local run. The capped comparison started after
+the initial visibility and connection changes. The last run in each row
+uses the rehearsal script above. Earlier runs used the same request
+pattern with an inline driver. The earlier uncapped setup shared a container
+between the web process and driver. All updated runs saved 144 sheets with
+zero request failures. These numbers apply to the unpublished team list
+and individual submissions, excluding simultaneous login, the full published
+results page, remote database delays and cold starts.
+
+### Automated tests
+
+The project includes automated test coverage for
 
 - API endpoints
 - Security (SQL injection, XSS, authentication)

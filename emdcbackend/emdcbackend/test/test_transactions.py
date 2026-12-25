@@ -1,18 +1,56 @@
 """
 Production-ready tests for database transaction integrity and rollback scenarios
 """
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
+
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 from rest_framework import status
 from django.contrib.auth.models import User
-from django.db import transaction, IntegrityError
+from django.db import connection, transaction, IntegrityError
 from django.core.exceptions import ValidationError
 from datetime import date
 from ..models import (
     Contest, Teams, Judge, Organizer, MapContestToOrganizer,
-    MapUserToRole, MapContestToTeam, JudgeClusters, MapContestToCluster
+    MapUserToRole, MapContestToTeam, JudgeClusters, MapContestToCluster,
+    Scoresheet, ScoresheetEnum,
 )
+
+
+class ConcurrentEditTests(TransactionTestCase):
+    def test_overlapping_draft_edits_preserve_both_questions(self):
+        user = User.objects.create(username="local-official", is_superuser=True)
+
+        def edit(endpoint, data):
+            try:
+                client = APIClient()
+                client.force_authenticate(user=user)
+                return client.post(reverse(endpoint), data, format="json").status_code
+            finally:
+                connection.close()
+
+        for endpoint in ("edit_score_sheets", "update_scores", "edit_score_sheet_field"):
+            with self.subTest(endpoint=endpoint), ThreadPoolExecutor(max_workers=1) as pool:
+                sheet = Scoresheet.objects.create(sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False)
+                payload = {"field": "field2", "new_value": 3} if endpoint == "edit_score_sheet_field" else {"field2": 3}
+                with transaction.atomic(), connection.cursor() as cursor:
+                    Scoresheet.objects.filter(pk=sheet.pk).update(field1=4)
+                    pending = pool.submit(edit, endpoint, {"id": sheet.pk, **payload})
+                    # Release the first edit only after the other connection is waiting.
+                    deadline = monotonic() + 5
+                    while True:
+                        cursor.execute("SELECT pg_stat_clear_snapshot()")
+                        cursor.execute("SELECT EXISTS (SELECT FROM pg_stat_activity "
+                                       "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))")
+                        if cursor.fetchone()[0]:
+                            break
+                        self.assertLess(monotonic(), deadline, "second edit never waited for the first")
+                        sleep(0.01)
+                self.assertEqual(pending.result(timeout=5), 200)
+                sheet.refresh_from_db()
+                self.assertEqual((sheet.field1, sheet.field2), (4, 3))
 
 
 class TransactionIntegrityTests(APITestCase):
@@ -146,24 +184,20 @@ class TransactionIntegrityTests(APITestCase):
         ])
     
     def test_foreign_key_constraint_enforcement(self):
-        """Test that foreign key constraints are enforced"""
-        # Try to create mapping with non-existent contest
-        from ..models import MapContestToTeam
-        
-        # May or may not raise exception depending on database constraints
-        try:
-            MapContestToTeam.objects.create(contestid=99999, teamid=1)
-            # If it doesn't raise, that's okay - constraint may be at application level
-        except (IntegrityError, ValueError):
-            # Expected behavior
-            pass
-    
+        from django.db import connection
+
+        team = Teams.objects.create(team_name="Invalid contest")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            MapContestToTeam.objects.create(contestid=-1, teamid=team.pk)
+            connection.check_constraints()
+        self.assertFalse(MapContestToTeam.objects.filter(teamid=team.pk).exists())
+
     def test_unique_constraint_enforcement(self):
         """Test that unique constraints are enforced"""
         # Create duplicate user
         User.objects.create_user(username="duplicate@example.com", password="password")
         
-        with self.assertRaises((IntegrityError, Exception)):
+        with self.assertRaises(IntegrityError):
             User.objects.create_user(username="duplicate@example.com", password="password2")
     
     def test_cascade_delete_behavior(self):
@@ -180,14 +214,11 @@ class TransactionIntegrityTests(APITestCase):
         )
         MapContestToTeam.objects.create(contestid=self.contest.id, teamid=team.id)
         
-        # Delete contest (if cascade is set up)
-        # Note: This depends on your model relationships
-        # Just verify it doesn't crash
-        try:
-            self.contest.delete()
-        except Exception:
-            pass  # May or may not cascade depending on model setup
-    
+        contest_id = self.contest.pk
+        self.contest.delete()
+        self.assertFalse(MapContestToTeam.objects.filter(contestid=contest_id).exists())
+        self.assertTrue(Teams.objects.filter(pk=team.pk).exists())
+
     def test_transaction_isolation(self):
         """Test transaction isolation"""
         # Create a team in one transaction

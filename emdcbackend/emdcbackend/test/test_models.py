@@ -1,3 +1,4 @@
+from django.contrib.auth.models import User
 from django.test import TestCase
 from datetime import date
 from ..models import (
@@ -29,6 +30,10 @@ from ..models import (
     RoleSharedPassword,
 )
 
+def make_contest():
+    return Contest.objects.create(name="Test", date=date.today(), is_open=True, is_tabulated=False)
+
+
 class ContestModelTest(TestCase):
     def test_contest_creation(self):
         contest = Contest.objects.create(name="Math Contest", date=date.today(), is_open=True, is_tabulated=False)
@@ -38,43 +43,53 @@ class ContestModelTest(TestCase):
 
 class MapContestToJudgeModelTest(TestCase):
     def test_map_contest_to_judge_creation(self):
-        mapping = MapContestToJudge.objects.create(contestid=1, judgeid=2)
-        self.assertEqual(mapping.contestid, 1)
-        self.assertEqual(mapping.judgeid, 2)
+        contest = make_contest()
+        judge = Judge.objects.create(contestid=contest.pk)
+        mapping = MapContestToJudge.objects.create(contestid=contest.pk, judgeid=judge.pk)
+        self.assertEqual(mapping.contestid, contest.pk)
+        self.assertEqual(mapping.judgeid, judge.pk)
 
 class MapContestToTeamModelTest(TestCase):
     def test_map_contest_to_team_creation(self):
-        mapping = MapContestToTeam.objects.create(contestid=1, teamid=3)
-        self.assertEqual(mapping.contestid, 1)
-        self.assertEqual(mapping.teamid, 3)
+        contest = make_contest()
+        team = Teams.objects.create(team_name="Team")
+        mapping = MapContestToTeam.objects.create(contestid=contest.pk, teamid=team.pk)
+        self.assertEqual(mapping.contestid, contest.pk)
+        self.assertEqual(mapping.teamid, team.pk)
 
 class MapContestToOrganizerModelTest(TestCase):
     def test_map_contest_to_organizer_creation(self):
-        mapping = MapContestToOrganizer.objects.create(contestid=1, organizerid=4)
-        self.assertEqual(mapping.contestid, 1)
-        self.assertEqual(mapping.organizerid, 4)
+        contest = make_contest()
+        organizer = Organizer.objects.create()
+        mapping = MapContestToOrganizer.objects.create(contestid=contest.pk, organizerid=organizer.pk)
+        self.assertEqual(mapping.contestid, contest.pk)
+        self.assertEqual(mapping.organizerid, organizer.pk)
 
 class JudgeModelTest(TestCase):
     def test_judge_creation(self):
+        contest = make_contest()
         judge = Judge.objects.create(
             first_name="Alice", 
             last_name="Brown", 
             phone_number="1234567890",
-            contestid=1, 
+            contestid=contest.pk,
             presentation=True, 
             mdo=False, 
             journal=True
         )
         self.assertEqual(judge.first_name, "Alice")
         self.assertEqual(judge.last_name, "Brown")
-        self.assertEqual(judge.contestid, 1)
+        self.assertEqual(judge.contestid, contest.pk)
         self.assertTrue(judge.presentation)
 
 class MapJudgeToClusterModelTest(TestCase):
     def test_map_judge_to_cluster_creation(self):
-        mapping = MapJudgeToCluster.objects.create(judgeid=5, clusterid=1)
-        self.assertEqual(mapping.judgeid, 5)
-        self.assertEqual(mapping.clusterid, 1)
+        contest = make_contest()
+        judge = Judge.objects.create(contestid=contest.pk)
+        cluster = JudgeClusters.objects.create(cluster_name="Group")
+        mapping = MapJudgeToCluster.objects.create(judgeid=judge.pk, clusterid=cluster.pk)
+        self.assertEqual(mapping.judgeid, judge.pk)
+        self.assertEqual(mapping.clusterid, cluster.pk)
 
 class JudgeClustersModelTest(TestCase):
     def test_judge_cluster_creation(self):
@@ -83,9 +98,11 @@ class JudgeClustersModelTest(TestCase):
 
 class MapClusterToTeamModelTest(TestCase):
     def test_map_cluster_to_team_creation(self):
-        mapping = MapClusterToTeam.objects.create(clusterid=1, teamid=2)
-        self.assertEqual(mapping.clusterid, 1)
-        self.assertEqual(mapping.teamid, 2)
+        team = Teams.objects.create(team_name="Team")
+        cluster = JudgeClusters.objects.create(cluster_name="Group")
+        mapping = MapClusterToTeam.objects.create(clusterid=cluster.pk, teamid=team.pk)
+        self.assertEqual(mapping.clusterid, cluster.pk)
+        self.assertEqual(mapping.teamid, team.pk)
 
 class TeamsModelTest(TestCase):
     def test_team_creation(self):
@@ -104,9 +121,11 @@ class TeamsModelTest(TestCase):
 
 class MapUserToRoleModelTest(TestCase):
     def test_map_user_to_role_creation(self):
-        mapping = MapUserToRole.objects.create(role=1, uuid=1, relatedid=2)
+        user = User.objects.create(username="test")
+        admin = Admin.objects.create()
+        mapping = MapUserToRole.objects.create(role=1, uuid=user.pk, relatedid=admin.pk)
         self.assertEqual(mapping.role, 1)
-        self.assertEqual(mapping.uuid, 1)
+        self.assertEqual(mapping.uuid, user.pk)
 
 class CoachModelTest(TestCase):
     def test_coach_creation(self):
@@ -120,8 +139,10 @@ class AdminModelTest(TestCase):
 
 class MapCoachToTeamModelTest(TestCase):
     def test_map_coach_to_team_creation(self):
-        mapping = MapCoachToTeam.objects.create(teamid=1, coachid=2)
-        self.assertEqual(mapping.teamid, 1)
+        team = Teams.objects.create(team_name="Team")
+        coach = Coach.objects.create()
+        mapping = MapCoachToTeam.objects.create(teamid=team.pk, coachid=coach.pk)
+        self.assertEqual(mapping.teamid, team.pk)
 
 class OrganizerModelTest(TestCase):
     def test_organizer_creation(self):
@@ -146,62 +167,84 @@ class ScoresheetModelTest(TestCase):
 
 class MapScoresheetToTeamJudgeModelTest(TestCase):
     def test_map_scoresheet_to_team_judge_creation(self):
+        contest = make_contest()
+        team = Teams.objects.create(team_name="Test team")
+        judge = Judge.objects.create(first_name="Test", last_name="Judge", contestid=contest.pk)
+        sheet = Scoresheet.objects.create(sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False)
         mapping = MapScoresheetToTeamJudge.objects.create(
-            teamid=1, 
-            judgeid=1, 
-            scoresheetid=1,
+            teamid=team.pk,
+            judgeid=judge.pk,
+            scoresheetid=sheet.pk,
             sheetType=ScoresheetEnum.PRESENTATION
         )
-        self.assertEqual(mapping.teamid, 1)
-        self.assertEqual(mapping.judgeid, 1)
+        self.assertEqual(mapping.teamid, team.pk)
+        self.assertEqual(mapping.judgeid, judge.pk)
+        self.assertEqual(mapping.scoresheetid, sheet.pk)
 
 class MapContestToClusterModelTest(TestCase):
     def test_map_contest_to_cluster_creation(self):
-        mapping = MapContestToCluster.objects.create(contestid=1, clusterid=2)
-        self.assertEqual(mapping.contestid, 1)
-        self.assertEqual(mapping.clusterid, 2)
+        contest = make_contest()
+        cluster = JudgeClusters.objects.create(cluster_name="Group")
+        mapping = MapContestToCluster.objects.create(contestid=contest.pk, clusterid=cluster.pk)
+        self.assertEqual(mapping.contestid, contest.pk)
+        self.assertEqual(mapping.clusterid, cluster.pk)
 
 class SpecialAwardModelTest(TestCase):
     def test_special_award_creation(self):
-        award = SpecialAward.objects.create(teamid=1, award_name="Best Design", isJudge=True)
-        self.assertEqual(award.teamid, 1)
+        team = Teams.objects.create(team_name="Team")
+        award = SpecialAward.objects.create(teamid=team.pk, award_name="Best Design", isJudge=True)
+        self.assertEqual(award.teamid, team.pk)
         self.assertEqual(award.award_name, "Best Design")
         self.assertTrue(award.isJudge)
 
 class BallotModelTest(TestCase):
     def test_ballot_creation(self):
-        ballot = Ballot.objects.create(contestid=1, isSubmitted=False)
-        self.assertEqual(ballot.contestid, 1)
+        contest = make_contest()
+        ballot = Ballot.objects.create(contestid=contest.pk, isSubmitted=False)
+        self.assertEqual(ballot.contestid, contest.pk)
         self.assertFalse(ballot.isSubmitted)
 
 class VotesModelTest(TestCase):
     def test_votes_creation(self):
-        vote = Votes.objects.create(votedteamid=1)
-        self.assertEqual(vote.votedteamid, 1)
+        team = Teams.objects.create(team_name="Team")
+        vote = Votes.objects.create(votedteamid=team.pk)
+        self.assertEqual(vote.votedteamid, team.pk)
 
 class MapBallotToVoteModelTest(TestCase):
     def test_map_ballot_to_vote_creation(self):
-        mapping = MapBallotToVote.objects.create(ballotid=1, voteid=2)
-        self.assertEqual(mapping.ballotid, 1)
-        self.assertEqual(mapping.voteid, 2)
+        contest = make_contest()
+        team = Teams.objects.create(team_name="Team")
+        ballot = Ballot.objects.create(contestid=contest.pk, isSubmitted=False)
+        vote = Votes.objects.create(votedteamid=team.pk)
+        mapping = MapBallotToVote.objects.create(ballotid=ballot.pk, voteid=vote.pk)
+        self.assertEqual(mapping.ballotid, ballot.pk)
+        self.assertEqual(mapping.voteid, vote.pk)
 
 class MapVoteToAwardModelTest(TestCase):
     def test_map_vote_to_award_creation(self):
-        mapping = MapVoteToAward.objects.create(awardid=1, voteid=2)
-        self.assertEqual(mapping.awardid, 1)
-        self.assertEqual(mapping.voteid, 2)
+        team = Teams.objects.create(team_name="Team")
+        vote = Votes.objects.create(votedteamid=team.pk)
+        award = SpecialAward.objects.create(teamid=team.pk, award_name="Best")
+        mapping = MapVoteToAward.objects.create(awardid=award.pk, voteid=vote.pk)
+        self.assertEqual(mapping.awardid, award.pk)
+        self.assertEqual(mapping.voteid, vote.pk)
 
 class MapTeamToVoteModelTest(TestCase):
     def test_map_team_to_vote_creation(self):
-        mapping = MapTeamToVote.objects.create(teamid=1, voteid=2)
-        self.assertEqual(mapping.teamid, 1)
-        self.assertEqual(mapping.voteid, 2)
+        team = Teams.objects.create(team_name="Team")
+        vote = Votes.objects.create(votedteamid=team.pk)
+        mapping = MapTeamToVote.objects.create(teamid=team.pk, voteid=vote.pk)
+        self.assertEqual(mapping.teamid, team.pk)
+        self.assertEqual(mapping.voteid, vote.pk)
 
 class MapAwardToContestModelTest(TestCase):
     def test_map_award_to_contest_creation(self):
-        mapping = MapAwardToContest.objects.create(contestid=1, awardid=2)
-        self.assertEqual(mapping.contestid, 1)
-        self.assertEqual(mapping.awardid, 2)
+        contest = make_contest()
+        team = Teams.objects.create(team_name="Team")
+        award = SpecialAward.objects.create(teamid=team.pk, award_name="Best")
+        mapping = MapAwardToContest.objects.create(contestid=contest.pk, awardid=award.pk)
+        self.assertEqual(mapping.contestid, contest.pk)
+        self.assertEqual(mapping.awardid, award.pk)
 
 class RoleSharedPasswordModelTest(TestCase):
     def test_role_shared_password_creation(self):

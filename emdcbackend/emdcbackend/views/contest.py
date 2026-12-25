@@ -216,7 +216,7 @@ def delete_contest(request, contest_id):
             from ..models import (
                 MapContestToJudge, MapContestToTeam, MapContestToOrganizer, MapContestToCluster,
                 MapJudgeToCluster, MapClusterToTeam, MapScoresheetToTeamJudge, Scoresheet,
-                Teams, JudgeClusters
+                Teams, JudgeClusters, Ballot, Votes, SpecialAward, Judge
             )
             
             # Step 1: Get all clusters in this contest
@@ -248,6 +248,14 @@ def delete_contest(request, contest_id):
                 .exclude(contestid=contest_id).exists()
             ]
             
+            if (Ballot.objects.filter(contestid=contest_id).exists()
+                    or Votes.objects.filter(votedteamid__in=exclusive_team_ids).exists()):
+                return Response(
+                    {"detail": "Review the contest ballots and team votes before deleting this contest."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            SpecialAward.objects.filter(teamid__in=exclusive_team_ids).update(teamid=0)
+
             # Step 4: Delete scoresheets for teams in this contest ONLY
             # Get scoresheet mappings for teams in this contest
             scoresheet_ids = []
@@ -301,6 +309,14 @@ def delete_contest(request, contest_id):
             MapContestToOrganizer.objects.filter(contestid=contest_id).delete()
             MapContestToCluster.objects.filter(contestid=contest_id).delete()
             
+            # Retain shared judges and use their next active membership as the
+            # default. A judge with no remaining contest keeps their profile.
+            from django.db.models import OuterRef, Subquery
+            remaining = MapContestToJudge.objects.filter(judgeid=OuterRef("pk")).order_by("contestid")
+            Judge.objects.filter(contestid=contest_id).update(
+                contestid=Subquery(remaining.values("contestid")[:1])
+            )
+
             # Step 10: Finally, delete the contest itself
             contest.delete()
             

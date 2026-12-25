@@ -65,6 +65,45 @@ class MultiContestPermissionTests(APITestCase):
         self.assertIn("every contest it belongs to", response.data["detail"])
         self.assertTrue(Teams.objects.filter(id=team.id).exists())
 
+    def test_contest_results_use_constant_queries_and_never_sort_by_hidden_rank(self):
+        from ..serializers import TeamSerializer
+
+        shared = self._link_team_to_both_contests()
+        shared.team_rank = 1
+        shared.total_score = 250
+        shared.save()
+        local = [Teams.objects.create(team_name=f"Team {i}", team_rank=25-i, total_score=i+1)
+                 for i in range(24)]
+        MapContestToTeam.objects.bulk_create([
+            MapContestToTeam(teamid=team.pk, contestid=self.managed_contest.pk) for team in local
+        ])
+        url = reverse("get_teams_by_contest_id", args=[self.managed_contest.pk])
+        self.client.force_authenticate(user=None)
+        with self.assertNumQueries(2):
+            hidden = self.client.get(url).data
+        self.assertEqual([row["id"] for row in hidden], [shared.pk, *(team.pk for team in local)])
+        self.assertEqual(set(hidden[0]), set(TeamSerializer(shared).data))
+        self.assertTrue(all(row["team_rank"] is None and row["total_score"] == 0 for row in hidden))
+
+        self.client.force_authenticate(user=self.organizer_user)
+        with self.assertNumQueries(6):
+            internal = self.client.get(url).data
+        self.assertEqual(internal[0]["total_score"], 24)
+        self.assertEqual(internal[-1], hidden[0])
+
+        self.client.force_authenticate(user=None)
+        self.managed_contest.results_published = True
+        self.managed_contest.save()
+        with self.assertNumQueries(4):
+            public = self.client.get(url).data
+        self.assertEqual(public, internal)
+        self.other_contest.results_published = True
+        self.other_contest.save()
+        self.assertEqual(self.client.get(url).data[0]["total_score"], 250)
+        self.managed_contest.results_published = False
+        self.managed_contest.save()
+        self.assertEqual(self.client.get(url).data, hidden)
+
     def test_organizer_can_still_view_shared_team_in_contest_rankings(self):
         team = self._link_team_to_both_contests()
         team.team_rank = 1
@@ -305,6 +344,36 @@ class MultiContestPermissionTests(APITestCase):
         self.assertFalse(
             MapClusterToTeam.objects.filter(clusterid=cluster.id, teamid=team.id).exists()
         )
+
+    def test_every_edit_sees_current_roles_and_all_linked_contests(self):
+        team = self._link_team_to_both_contests()
+        judge = Judge.objects.create(contestid=self.managed_contest.pk)
+        user = User.objects.create(username="shared-judge")
+        role = MapUserToRole.objects.create(uuid=user.pk, role=3, relatedid=judge.pk)
+        MapContestToJudge.objects.create(contestid=self.managed_contest.pk, judgeid=judge.pk)
+        sheet = Scoresheet.objects.create(sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False)
+        MapScoresheetToTeamJudge.objects.create(
+            scoresheetid=sheet.pk, teamid=team.pk, judgeid=judge.pk, sheetType=sheet.sheetType,
+        )
+        self.client.force_authenticate(user=user)
+
+        def edit(value):
+            return self.client.post(reverse("edit_score_sheets"), {"id": sheet.pk, "field1": value},
+                                    format="json").status_code
+
+        self.assertEqual(edit(1), status.HTTP_200_OK)
+        # The judge belongs only to the open contest. The same score is used
+        # in the other contest, so closing it must prevent ordinary edits too.
+        self.other_contest.is_open = False
+        self.other_contest.save()
+        self.assertEqual(edit(2), status.HTTP_409_CONFLICT)
+        self.other_contest.is_open = True
+        self.other_contest.save()
+        self.assertEqual(edit(3), status.HTTP_200_OK)
+        role.delete()
+        self.assertEqual(edit(4), status.HTTP_403_FORBIDDEN)
+        sheet.refresh_from_db()
+        self.assertEqual(sheet.field1, 3)
 
     def test_organizer_cannot_access_scoresheet_for_shared_team(self):
         team = self._link_team_to_both_contests()

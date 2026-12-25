@@ -63,7 +63,7 @@ class UserAuthTests(APITestCase):
     def test_login_uses_same_error_for_unknown_and_shared_password_accounts(self):
         judge = Judge.objects.create(
             first_name="Shared", last_name="Judge", phone_number="5551112222",
-            contestid=1,
+            contestid=None,
         )
         judge_user = User.objects.create_user(username="shared-judge@example.com")
         MapUserToRole.objects.create(uuid=judge_user.id, role=3, relatedid=judge.id)

@@ -1,6 +1,9 @@
 import logging
 import threading
+from functools import lru_cache
+from time import sleep
 
+from psycopg import sql
 from rest_framework import status
 from rest_framework.decorators import (
     api_view,
@@ -13,7 +16,7 @@ from rest_framework.permissions import IsAuthenticated
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import Http404
-from django.db import connections, models, transaction
+from django.db import OperationalError, connection, connections, models, transaction
 from rest_framework.exceptions import ValidationError
 from .Maps.MapScoreSheet import delete_score_sheet_mapping
 from .contest_utils import judge_cluster_assignments_for_contest
@@ -28,21 +31,41 @@ _pending_contests = set()
 _tabulation_worker = None
 
 
+def _refresh_rankings(contest_id):
+    """Retry a transient database failure without replaying the judge's save."""
+    from .tabulation import recompute_totals_and_ranks
+
+    for attempt in range(3):
+        try:
+            # Each pass starts a new transaction and recomputes from stored scores.
+            recompute_totals_and_ranks(contest_id)
+            return
+        except OperationalError:
+            if attempt == 2:
+                raise
+            connections.close_all()
+            logger.warning("Retrying ranking update for contest %s after a database error", contest_id)
+            sleep(0.25 * (2 ** attempt))
+
+
 def _drain_tabulation_queue():
     global _tabulation_worker
-    from .tabulation import recompute_totals_and_ranks
 
     while True:
         with _tabulation_lock:
             if not _pending_contests:
                 _tabulation_worker = None
                 return
+        # A fixed window batches a judging burst without indefinitely
+        # delaying ranks when requests keep arriving. Never sleep under lock.
+        sleep(0.75)
+        with _tabulation_lock:
             contest_ids = sorted(_pending_contests)
             _pending_contests.clear()
 
         for contest_id in contest_ids:
             try:
-                recompute_totals_and_ranks(contest_id)
+                _refresh_rankings(contest_id)
             except Exception:
                 logger.exception(
                     "Unexpected error while recalculating results for contest %s",
@@ -62,21 +85,20 @@ def _schedule_tabulation_for_team(team_id):
     if not contest_ids:
         return
 
-    def enqueue():
-        global _tabulation_worker
-        with _tabulation_lock:
-            _pending_contests.update(contest_ids)
-            if _tabulation_worker is None:
-                try:
-                    _tabulation_worker = threading.Thread(
-                        target=_drain_tabulation_queue, daemon=True
-                    )
-                    _tabulation_worker.start()
-                except Exception:
-                    _tabulation_worker = None
-                    logger.exception("Unable to start the result recalculation worker")
+    transaction.on_commit(lambda: _enqueue_tabulation(contest_ids))
 
-    transaction.on_commit(enqueue)
+
+def _enqueue_tabulation(contest_ids):
+    global _tabulation_worker
+    with _tabulation_lock:
+        _pending_contests.update(contest_ids)
+        if _tabulation_worker is None:
+            try:
+                _tabulation_worker = threading.Thread(target=_drain_tabulation_queue, daemon=True)
+                _tabulation_worker.start()
+            except Exception:
+                _tabulation_worker = None
+                logger.exception("Unable to start the result recalculation worker")
 
 
 def _parse_boolean(value, field_name="value"):
@@ -92,35 +114,109 @@ def _parse_boolean(value, field_name="value"):
     raise DjangoValidationError({field_name: "Must be true or false."})
 
 
-def _can_edit_scoresheet(user, scoresheet):
-    """Allow only the assigned judge, the contest organizer, or an administrator."""
-    if user.is_superuser:
-        return True
+@lru_cache(maxsize=1)
+def _access_sql():
+    # Two independent joins in one round trip and one database snapshot.
+    # A cross join would multiply assignments by the number of user roles.
+    # LEFT JOIN preserves assignments with no contest. Only roles of type
+    # judge contribute judge contests, even if role IDs overlap.
+    return sql.SQL("""
+        SELECT r.role, r.relatedid, NULL AS sheet, NULL AS team, NULL AS judge, j.contestid
+        FROM {roles} r
+        LEFT JOIN {judges} j
+          ON r.role = %s AND j.judgeid = r.relatedid
+        WHERE r.uuid = %s
+        UNION ALL
+        SELECT NULL, NULL, m.scoresheetid, m.teamid, m.judgeid, t.contestid
+        FROM {mappings} m
+        LEFT JOIN {teams} t ON t.teamid = m.teamid
+        WHERE m.scoresheetid = ANY(%s)
+    """).format(
+        roles=sql.Identifier(MapUserToRole._meta.db_table),
+        judges=sql.Identifier(MapContestToJudge._meta.db_table),
+        mappings=sql.Identifier(MapScoresheetToTeamJudge._meta.db_table),
+        teams=sql.Identifier(MapContestToTeam._meta.db_table),
+    ).as_string(connection.connection).strip()
 
-    role_mappings = MapUserToRole.objects.filter(uuid=user.id)
-    if role_mappings.filter(role=MapUserToRole.RoleEnum.ADMIN).exists():
-        return True
 
-    score_mappings = MapScoresheetToTeamJudge.objects.filter(scoresheetid=scoresheet.id)
-    judge_ids = role_mappings.filter(
-        role=MapUserToRole.RoleEnum.JUDGE
-    ).values_list("relatedid", flat=True)
-    if score_mappings.filter(judgeid__in=judge_ids).exists():
-        return True
+def score_access(user_id, sheet_ids):
+    """Read fresh role and assignment data. Keep each team's full contest set."""
+    roles, judge_contests = set(), set()
+    links = {pk: set() for pk in sheet_ids}
+    contests = {}
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute(_access_sql(), [MapUserToRole.RoleEnum.JUDGE.value, user_id, list(sheet_ids)])
+            for role, related, sheet, team, judge, contest in cursor:
+                if sheet is None:
+                    roles.add((role, related))
+                    if contest is not None:
+                        judge_contests.add(contest)
+                else:
+                    links[sheet].add((team, judge))
+                    ids = contests.setdefault(team, set())
+                    if contest is not None:
+                        ids.add(contest)
+    else:
+        roles.update(MapUserToRole.objects.filter(uuid=user_id).values_list("role", "relatedid"))
+        judges = {pk for role, pk in roles if role == MapUserToRole.RoleEnum.JUDGE}
+        judge_contests.update(MapContestToJudge.objects.filter(
+            judgeid__in=judges
+        ).values_list("contestid", flat=True))
+        for sheet, team, judge in MapScoresheetToTeamJudge.objects.filter(
+            scoresheetid__in=sheet_ids
+        ).values_list("scoresheetid", "teamid", "judgeid"):
+            links[sheet].add((team, judge))
+            contests[team] = set()
+        for team, contest in MapContestToTeam.objects.filter(
+            teamid__in=contests.keys()
+        ).values_list("teamid", "contestid"):
+            contests[team].add(contest)
+    return roles, judge_contests, links, contests
 
-    organizer_ids = list(role_mappings.filter(
-        role=MapUserToRole.RoleEnum.ORGANIZER
-    ).values_list("relatedid", flat=True))
-    team_ids = score_mappings.values_list("teamid", flat=True)
-    contest_ids = set(MapContestToTeam.objects.filter(
-        teamid__in=team_ids
-    ).values_list("contestid", flat=True))
-    if not organizer_ids or not contest_ids:
-        return False
-    managed_contest_ids = set(MapContestToOrganizer.objects.filter(
-        contestid__in=contest_ids, organizerid__in=organizer_ids
-    ).values_list("contestid", flat=True))
-    return contest_ids.issubset(managed_contest_ids)
+
+class _SheetAccess:
+    """Current roles and assignments for a single locked edit or read."""
+
+    def __init__(self, user, sheet):
+        self.user = user
+        self.sheet = sheet
+        roles, judge_contests, links, contests = score_access(user.pk, [sheet.pk])
+        role = MapUserToRole.RoleEnum
+        self.admin = user.is_superuser or any(kind == role.ADMIN for kind, _ in roles)
+        self.organizers = {pk for kind, pk in roles if kind == role.ORGANIZER}
+        judges = {pk for kind, pk in roles if kind == role.JUDGE}
+        self.teams = {team for team, _ in links[sheet.pk]}
+        assigned = {team for team, judge in links[sheet.pk] if judge in judges}
+        self.assigned = bool(assigned)
+        self.contests = {pk for ids in contests.values() for pk in ids}
+        self.judging = judge_contests & {pk for team in assigned for pk in contests[team]}
+
+    def can_edit(self):
+        if self.admin or self.assigned:
+            return True
+        if not self.organizers or not self.contests:
+            return False
+        managed = set(MapContestToOrganizer.objects.filter(
+            contestid__in=self.contests, organizerid__in=self.organizers
+        ).values_list("contestid", flat=True))
+        return self.contests.issubset(managed)
+
+    def rejection(self):
+        if not self.can_edit():
+            return Response({"detail": "You cannot edit this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
+        if self.admin or not self.judging:
+            return None
+        if _closed_contests(self.judging).exists():
+            reason = "Scores cannot be changed after the contest is closed."
+        elif (self.sheet.sheetType not in (ScoresheetEnum.REDESIGN, ScoresheetEnum.CHAMPIONSHIP)
+              and any(_finals_started(pk) for pk in self.judging)):
+            reason = "Preliminary scores cannot be changed after the final round starts."
+        else:
+            return None
+        if _can_correct_closed_scores(self.user, self.sheet):
+            return None
+        return Response({"detail": reason}, status=status.HTTP_409_CONFLICT)
 
 
 def _is_admin(user):
@@ -138,15 +234,14 @@ def _scoresheet_contest_ids(scoresheet):
     ).values_list("contestid", flat=True))
 
 
-def _is_closed_score_correction(scoresheet):
-    contest_ids = _scoresheet_contest_ids(scoresheet)
-    return bool(contest_ids) and Contest.objects.filter(
+def _closed_contests(contest_ids):
+    return Contest.objects.filter(
         id__in=contest_ids
     ).filter(
         models.Q(is_open=False)
         | models.Q(is_tabulated=True)
         | models.Q(results_published=True)
-    ).exists()
+    )
 
 
 def _can_correct_closed_scores(user, scoresheet):
@@ -183,8 +278,11 @@ def _can_correct_closed_scores(user, scoresheet):
     return assigned and bool(contest_ids) and contest_ids.issubset(assigned_contests)
 
 
-def _correction_details(request, scoresheet, old_values, new_values):
-    if old_values == new_values or not _is_closed_score_correction(scoresheet):
+def _correction_details(request, access, old_values, new_values):
+    scoresheet = access.sheet
+    # Recheck current flags across ALL linked contests, including those
+    # shared with another judge, before deciding to skip the audit.
+    if old_values == new_values or not _closed_contests(access.contests).exists():
         return None, None
     if not _can_correct_closed_scores(request.user, scoresheet):
         return None, Response(
@@ -223,81 +321,63 @@ def _record_correction(audit_data):
         ScoreCorrectionAudit.objects.create(**audit_data)
 
 
+def _editable_fields(sheet_type):
+    if sheet_type == ScoresheetEnum.OTHERPENALTIES:
+        return range(1, 9)
+    elif sheet_type == ScoresheetEnum.REDESIGN:
+        return (*range(1, 8), 9)
+    elif sheet_type == ScoresheetEnum.CHAMPIONSHIP:
+        return range(1, 44)
+    elif sheet_type == ScoresheetEnum.RUNPENALTIES:
+        return range(1, 18)
+    else:
+        return range(1, 10)
+
+
 def _scoresheet_snapshot(scoresheet):
     return {
         "isSubmitted": scoresheet.isSubmitted,
         **{
             f"field{number}": getattr(scoresheet, f"field{number}")
-            for number in range(1, 43)
+            for number in range(1, 44)
         },
     }
 
 
-def _judge_scoresheet_lock_reason(user, scoresheet):
-    """Explain why an assigned judge can no longer change this sheet."""
+def _saved_sheet_data(sheet):
+    """Serialize the validated primitive fields without rebuilding 46 DRF fields."""
+    data = {"id": sheet.pk, "sheetType": sheet.sheetType, **_scoresheet_snapshot(sheet)}
+    return ScoresheetSerializer.normalize_penalty(data)
+
+
+@lru_cache(maxsize=64)
+def _finals_query(contest_id):
+    """Reuse only the compiled membership query and its bound parameters."""
     from ..models import JudgeClusters
 
-    judge_ids = set(MapUserToRole.objects.filter(
-        uuid=user.id, role=MapUserToRole.RoleEnum.JUDGE
-    ).values_list("relatedid", flat=True))
-    if not judge_ids:
-        return None
-
-    mappings = MapScoresheetToTeamJudge.objects.filter(
-        scoresheetid=scoresheet.id, judgeid__in=judge_ids
-    )
-    if not mappings.exists():
-        return None
-
-    if _can_correct_closed_scores(user, scoresheet):
-        return None
-
-    team_ids = mappings.values_list("teamid", flat=True)
-    contest_ids = MapContestToTeam.objects.filter(
-        teamid__in=team_ids
-    ).values_list("contestid", flat=True)
-    assigned_contest_ids = MapContestToJudge.objects.filter(
-        judgeid__in=judge_ids, contestid__in=contest_ids
-    ).values_list("contestid", flat=True)
-    if Contest.objects.filter(id__in=assigned_contest_ids).filter(
-        models.Q(is_open=False)
-        | models.Q(is_tabulated=True)
-        | models.Q(results_published=True)
-    ).exists():
-        return "Scores cannot be changed after the contest is closed."
-
-    if scoresheet.sheetType in (ScoresheetEnum.REDESIGN, ScoresheetEnum.CHAMPIONSHIP):
-        return None
-
-    # Advancement activates and fills the final-round clusters. Empty setup
-    # clusters do not close preliminary scoring, and undo clears the mappings.
+    # Empty setup clusters do not close preliminary scoring.
     final_clusters = JudgeClusters.objects.filter(is_active=True).filter(
         models.Q(cluster_type__in=("championship", "redesign"))
         | models.Q(cluster_name__icontains="championship")
         | models.Q(cluster_name__icontains="redesign")
     ).values_list("id", flat=True)
-    for contest_id in set(assigned_contest_ids):
-        cluster_ids = MapContestToCluster.objects.filter(
-            contestid=contest_id, clusterid__in=final_clusters
-        ).values_list("clusterid", flat=True)
-        contest_team_ids = MapContestToTeam.objects.filter(
-            contestid=contest_id
-        ).values_list("teamid", flat=True)
-        if MapClusterToTeam.objects.filter(
-            clusterid__in=cluster_ids, teamid__in=contest_team_ids
-        ).exists():
-            return "Preliminary scores cannot be changed after the final round starts."
-    return None
+    cluster_ids = MapContestToCluster.objects.filter(
+        contestid=contest_id, clusterid__in=final_clusters
+    ).values_list("clusterid", flat=True)
+    contest_team_ids = MapContestToTeam.objects.filter(
+        contestid=contest_id
+    ).values_list("teamid", flat=True)
+    matches = MapClusterToTeam.objects.filter(
+        clusterid__in=cluster_ids, teamid__in=contest_team_ids
+    ).values_list("pk")[:1]
+    return matches.query.sql_with_params()
 
 
-def _locked_scoresheet_response(user, scoresheet):
-    reason = _judge_scoresheet_lock_reason(user, scoresheet)
-    if reason:
-        return Response(
-            {"detail": reason},
-            status=status.HTTP_409_CONFLICT,
-        )
-    return None
+def _finals_started(contest_id):
+    # Fetch a new answer for each request, including immediately after advancement.
+    with connection.cursor() as cursor:
+        cursor.execute(*_finals_query(contest_id))
+        return cursor.fetchone() is not None
 
 
 def _can_view_contest_scores(user, contest_id, judge_id):
@@ -358,7 +438,7 @@ def _can_view_team_score_details(user, team_id):
 @permission_classes([IsAuthenticated])
 def scores_by_id(request, scores_id):
     scores = get_object_or_404(Scoresheet, id=scores_id)
-    if not _can_edit_scoresheet(request.user, scores):
+    if not _SheetAccess(request.user, scores).can_edit():
         return Response({"detail": "You cannot view this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
     serializer = ScoresheetSerializer(instance=scores)
     return Response({"ScoreSheet": serializer.data}, status=status.HTTP_200_OK)
@@ -381,15 +461,15 @@ def create_score_sheet(request):
 @api_view(["POST"])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def edit_score_sheet(request):
     try:
         scores_id = request.data.get("id")
         if scores_id is None:
             return Response({"detail": "id is required."}, status=status.HTTP_400_BAD_REQUEST)
-        scores = get_object_or_404(Scoresheet, id=scores_id)
-        if not _can_edit_scoresheet(request.user, scores):
-            return Response({"detail": "You cannot edit this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
-        locked_response = _locked_scoresheet_response(request.user, scores)
+        scores = get_object_or_404(Scoresheet.objects.select_for_update(), id=scores_id)
+        access = _SheetAccess(request.user, scores)
+        locked_response = access.rejection()
         if locked_response:
             return locked_response
         was_submitted = scores.isSubmitted
@@ -413,16 +493,7 @@ def edit_score_sheet(request):
                 request.data["isSubmitted"], "isSubmitted"
             )
 
-        if scores.sheetType == ScoresheetEnum.OTHERPENALTIES:
-            editable_field_numbers = range(1, 8)
-        elif scores.sheetType == ScoresheetEnum.REDESIGN:
-            editable_field_numbers = (*range(1, 8), 9)
-        elif scores.sheetType == ScoresheetEnum.CHAMPIONSHIP:
-            editable_field_numbers = range(1, 43)
-        elif scores.sheetType == ScoresheetEnum.RUNPENALTIES:
-            editable_field_numbers = range(1, 18)
-        else:
-            editable_field_numbers = range(1, 10)
+        editable_field_numbers = _editable_fields(scores.sheetType)
 
         comment_fields = {"field9", "field18"}
         for field_number in editable_field_numbers:
@@ -440,7 +511,7 @@ def edit_score_sheet(request):
         }
         new_values = {key: proposed_snapshot[key] for key in old_values}
         audit_data, audit_response = _correction_details(
-            request, scores, old_values, new_values
+            request, access, old_values, new_values
         )
         if audit_response:
             return audit_response
@@ -458,14 +529,12 @@ def edit_score_sheet(request):
         # returned to draft status.
         if was_submitted or scores.isSubmitted:
             try:
-                team_mapping = MapScoresheetToTeamJudge.objects.filter(scoresheetid=scores.id).first()
-                if team_mapping:
-                    _schedule_tabulation_for_team(team_mapping.teamid)
+                for team_id in access.teams:
+                    _schedule_tabulation_for_team(team_id)
             except Exception:
                 logger.exception("Unable to schedule result recalculation for scoresheet %s", scores.id)
         
-        serializer = ScoresheetSerializer(instance=scores)
-        return Response({"edit_score_sheets": serializer.data})
+        return Response({"edit_score_sheets": _saved_sheet_data(scores)})
     except Http404:
         raise
     except DjangoValidationError as e:
@@ -477,15 +546,15 @@ def edit_score_sheet(request):
 @api_view(["POST"])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def update_scores(request):
     try:
         scores_id = request.data.get("id")
         if scores_id is None:
             return Response({"detail": "id is required."}, status=status.HTTP_400_BAD_REQUEST)
-        scores = get_object_or_404(Scoresheet, id=scores_id)
-        if not _can_edit_scoresheet(request.user, scores):
-            return Response({"detail": "You cannot edit this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
-        locked_response = _locked_scoresheet_response(request.user, scores)
+        scores = get_object_or_404(Scoresheet.objects.select_for_update(), id=scores_id)
+        access = _SheetAccess(request.user, scores)
+        locked_response = access.rejection()
         if locked_response:
             return locked_response
         was_submitted = scores.isSubmitted
@@ -496,16 +565,7 @@ def update_scores(request):
                 request.data["isSubmitted"], "isSubmitted"
             )
 
-        if scores.sheetType == ScoresheetEnum.OTHERPENALTIES:
-            editable_field_numbers = range(1, 8)
-        elif scores.sheetType == ScoresheetEnum.REDESIGN:
-            editable_field_numbers = (*range(1, 8), 9)
-        elif scores.sheetType == ScoresheetEnum.CHAMPIONSHIP:
-            editable_field_numbers = range(1, 43)
-        elif scores.sheetType == ScoresheetEnum.RUNPENALTIES:
-            editable_field_numbers = range(1, 18)
-        else:
-            editable_field_numbers = range(1, 10)
+        editable_field_numbers = _editable_fields(scores.sheetType)
 
         comment_fields = {"field9", "field18"}
         for field_number in editable_field_numbers:
@@ -523,7 +583,7 @@ def update_scores(request):
         }
         new_values = {key: proposed_snapshot[key] for key in old_values}
         audit_data, audit_response = _correction_details(
-            request, scores, old_values, new_values
+            request, access, old_values, new_values
         )
         if audit_response:
             return audit_response
@@ -536,21 +596,15 @@ def update_scores(request):
                     key: normalized[key] for key in old_values
                 }
                 _record_correction(audit_data)
-        
-        # Reload from database to verify save
-        scores.refresh_from_db()
-        
-        serializer = ScoresheetSerializer(instance=scores)
-        
+
         if was_submitted or scores.isSubmitted:
             try:
-                team_mapping = MapScoresheetToTeamJudge.objects.filter(scoresheetid=scores.id).first()
-                if team_mapping:
-                    _schedule_tabulation_for_team(team_mapping.teamid)
+                for team_id in access.teams:
+                    _schedule_tabulation_for_team(team_id)
             except Exception:
                 logger.exception("Unable to schedule result recalculation for scoresheet %s", scores.id)
         
-        return Response({"updated_sheet": serializer.data})
+        return Response({"updated_sheet": _saved_sheet_data(scores)})
     except DjangoValidationError as e:
         return Response({"errors": e.message_dict}, status=status.HTTP_400_BAD_REQUEST)
     except Http404:
@@ -562,6 +616,7 @@ def update_scores(request):
 @api_view(["POST"])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@transaction.atomic
 def edit_score_sheet_field(request):
     scores_id = request.data.get("id")
     field = request.data.get("field")
@@ -571,10 +626,9 @@ def edit_score_sheet_field(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    sheet = get_object_or_404(Scoresheet, id=scores_id)
-    if not _can_edit_scoresheet(request.user, sheet):
-        return Response({"detail": "You cannot edit this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
-    locked_response = _locked_scoresheet_response(request.user, sheet)
+    sheet = get_object_or_404(Scoresheet.objects.select_for_update(), id=scores_id)
+    access = _SheetAccess(request.user, sheet)
+    locked_response = access.rejection()
     if locked_response:
         return locked_response
     was_submitted = sheet.isSubmitted
@@ -585,16 +639,7 @@ def edit_score_sheet_field(request):
     else:
         field_name = field
 
-    if sheet.sheetType == ScoresheetEnum.OTHERPENALTIES:
-        editable_field_numbers = range(1, 8)
-    elif sheet.sheetType == ScoresheetEnum.REDESIGN:
-        editable_field_numbers = (*range(1, 8), 9)
-    elif sheet.sheetType == ScoresheetEnum.CHAMPIONSHIP:
-        editable_field_numbers = range(1, 43)
-    elif sheet.sheetType == ScoresheetEnum.RUNPENALTIES:
-        editable_field_numbers = range(1, 18)
-    else:
-        editable_field_numbers = range(1, 10)
+    editable_field_numbers = _editable_fields(sheet.sheetType)
 
     allowed_fields = {
         f"field{number}" for number in editable_field_numbers
@@ -613,7 +658,7 @@ def edit_score_sheet_field(request):
     changed = original_value != new_value
     audit_data, audit_response = _correction_details(
         request,
-        sheet,
+        access,
         {field_name: original_value} if changed else {},
         {field_name: new_value} if changed else {},
     )
@@ -632,14 +677,10 @@ def edit_score_sheet_field(request):
         return Response({"errors": e.message_dict}, status=status.HTTP_400_BAD_REQUEST)
 
     if was_submitted or sheet.isSubmitted:
-        team_ids = MapScoresheetToTeamJudge.objects.filter(
-            scoresheetid=sheet.id
-        ).values_list("teamid", flat=True).distinct()
-        for team_id in team_ids:
+        for team_id in access.teams:
             _schedule_tabulation_for_team(team_id)
 
-    serializer = ScoresheetSerializer(instance=sheet)
-    return Response({"score_sheet": serializer.data}, status=status.HTTP_200_OK)
+    return Response({"score_sheet": _saved_sheet_data(sheet)}, status=status.HTTP_200_OK)
 
 
 @api_view(["DELETE"])
@@ -652,16 +693,15 @@ def delete_score_sheet(request, scores_id):
             {"detail": "Only administrators can delete scoresheets."},
             status=status.HTTP_403_FORBIDDEN,
         )
-    scores = get_object_or_404(Scoresheet, id=scores_id)
-    if not _can_edit_scoresheet(request.user, scores):
-        return Response({"detail": "You cannot edit this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
-    locked_response = _locked_scoresheet_response(request.user, scores)
+    scores = get_object_or_404(Scoresheet.objects.select_for_update(), id=scores_id)
+    access = _SheetAccess(request.user, scores)
+    locked_response = access.rejection()
     if locked_response:
         return locked_response
 
     audit_data, audit_response = _correction_details(
         request,
-        scores,
+        access,
         _scoresheet_snapshot(scores),
         {"deleted": True},
     )
@@ -683,7 +723,10 @@ def delete_score_sheet(request, scores_id):
 def create_score_sheet_helper(map_data):
     serializer = ScoresheetSerializer(data=map_data)
     if serializer.is_valid():
-        serializer.save()
+        try:
+            serializer.save()
+        except DjangoValidationError as exc:
+            return {"errors": exc.message_dict}
         return serializer.data
     else:
         return {"errors": serializer.errors}
@@ -753,6 +796,7 @@ def create_base_score_sheet_otherpenalties():
         "field5": 0.0,
         "field6": 0.0,
         "field7": 0.0,
+        "field8": 0.0,
         "field9": ""
     }
 
@@ -798,11 +842,11 @@ def create_base_score_sheet_Championship():
         "field14": None, "field15": None, "field16": None, "field17": None,
         # Presentation comment field 18
         "field18": "",
-        # Penalty fields 19-42 (General Penalties: 19-25, Run Penalties: 26-42)
+        # General penalties: 19-25 and 43. Run penalties: 26-42.
         "field19": 0.0, "field20": 0.0, "field21": 0.0, "field22": 0.0, "field23": 0.0, "field24": 0.0, "field25": 0.0,
         "field26": 0.0, "field27": 0.0, "field28": 0.0, "field29": 0.0, "field30": 0.0, "field31": 0.0, "field32": 0.0,
         "field33": 0.0, "field34": 0.0, "field35": 0.0, "field36": 0.0, "field37": 0.0, "field38": 0.0, "field39": 0.0,
-        "field40": 0.0, "field41": 0.0, "field42": 0.0
+        "field40": 0.0, "field41": 0.0, "field42": 0.0, "field43": 0.0
     }
 
     serializer = ScoresheetSerializer(data=base_score_data)
@@ -1204,9 +1248,9 @@ def get_scoresheet_details_by_team(request, team_id):
     journal_scoresheet_details = [[] for _ in range(9)]
     machinedesign_scoresheet_details = [[] for _ in range(9)]
     run_penalties_scoresheet_details = [[] for _ in range(16)]
-    other_penalties_scoresheet_details = [[] for _ in range(7)]
+    other_penalties_scoresheet_details = [[] for _ in range(8)]
     redesign_scoresheet_details = [[] for _ in range(8)]
-    championship_scoresheet_details = [[] for _ in range(42)]  # Fields 1-42 (including penalty fields 19-42)
+    championship_scoresheet_details = [[] for _ in range(43)]
     for sheet in scoresheets:
       if sheet.sheetType == 1:
         presentation_scoresheet_details[0].append(sheet.field1)
@@ -1264,6 +1308,7 @@ def get_scoresheet_details_by_team(request, team_id):
         other_penalties_scoresheet_details[4].append(sheet.field5)
         other_penalties_scoresheet_details[5].append(sheet.field6)
         other_penalties_scoresheet_details[6].append(sheet.field7)
+        other_penalties_scoresheet_details[7].append(sheet.field8 or 0)
       elif sheet.sheetType == 6:
         redesign_scoresheet_details[0].append(sheet.field1)
         redesign_scoresheet_details[1].append(sheet.field2)
@@ -1296,7 +1341,7 @@ def get_scoresheet_details_by_team(request, team_id):
         championship_scoresheet_details[16].append(sheet.field17)
         championship_scoresheet_details[17].append(sheet.field18)  # Presentation comment
         
-        # Penalty fields 19-42 (General Penalties: 19-25, Run Penalties: 26-42)
+        # General penalties: 19-25 and 43. Run penalties: 26-42.
         championship_scoresheet_details[18].append(sheet.field19)  # General Penalty 1
         championship_scoresheet_details[19].append(sheet.field20)  # General Penalty 2
         championship_scoresheet_details[20].append(sheet.field21)  # General Penalty 3
@@ -1321,6 +1366,7 @@ def get_scoresheet_details_by_team(request, team_id):
         championship_scoresheet_details[39].append(sheet.field40)  # Run Penalty 15
         championship_scoresheet_details[40].append(sheet.field41)  # Run Penalty 16
         championship_scoresheet_details[41].append(sheet.field42)  # Run Penalty 17
+        championship_scoresheet_details[42].append(sheet.field43 or 0)
 
     presentation_scoresheet_response = {
       "1": presentation_scoresheet_details[0],
@@ -1382,6 +1428,7 @@ def get_scoresheet_details_by_team(request, team_id):
       "5": other_penalties_scoresheet_details[4],
       "6": other_penalties_scoresheet_details[5],
       "7": other_penalties_scoresheet_details[6],
+      "8": other_penalties_scoresheet_details[7],
     }
     redesign_scoresheet_response = {
       "1": redesign_scoresheet_details[0],
@@ -1438,6 +1485,7 @@ def get_scoresheet_details_by_team(request, team_id):
       "field40": championship_scoresheet_details[39],  # Run Penalty 15
       "field41": championship_scoresheet_details[40],  # Run Penalty 16
       "field42": championship_scoresheet_details[41],  # Run Penalty 17
+      "field43": championship_scoresheet_details[42],
     }
     
 
@@ -1486,9 +1534,9 @@ def get_scoresheet_details_for_contest(request):
         journal_scoresheet_details = [[] for _ in range(9)]
         machinedesign_scoresheet_details = [[] for _ in range(9)]
         run_penalties_scoresheet_details = [[] for _ in range(16)]
-        other_penalties_scoresheet_details = [[] for _ in range(7)]
+        other_penalties_scoresheet_details = [[] for _ in range(8)]
         redesign_scoresheet_details = [[] for _ in range(8)]
-        championship_scoresheet_details = [[] for _ in range(42)]  # Fields 1-42 (including penalty fields 19-42)
+        championship_scoresheet_details = [[] for _ in range(43)]
         for sheet in scoresheets:
             if sheet.sheetType == 1:
                 presentation_scoresheet_details[0].append(sheet.field1)
@@ -1546,6 +1594,7 @@ def get_scoresheet_details_for_contest(request):
                 other_penalties_scoresheet_details[4].append(sheet.field5)
                 other_penalties_scoresheet_details[5].append(sheet.field6)
                 other_penalties_scoresheet_details[6].append(sheet.field7)
+                other_penalties_scoresheet_details[7].append(sheet.field8 or 0)
             elif sheet.sheetType == 6:
                 redesign_scoresheet_details[0].append(sheet.field1)
                 redesign_scoresheet_details[1].append(sheet.field2)
@@ -1577,7 +1626,7 @@ def get_scoresheet_details_for_contest(request):
                 championship_scoresheet_details[16].append(sheet.field17)
                 championship_scoresheet_details[17].append(sheet.field18)  # Presentation comment
                 
-                # Penalty fields 19-42 (General Penalties: 19-25, Run Penalties: 26-42)
+                # General penalties: 19-25 and 43. Run penalties: 26-42.
                 championship_scoresheet_details[18].append(sheet.field19)  # General Penalty 1
                 championship_scoresheet_details[19].append(sheet.field20)  # General Penalty 2
                 championship_scoresheet_details[20].append(sheet.field21)  # General Penalty 3
@@ -1602,6 +1651,7 @@ def get_scoresheet_details_for_contest(request):
                 championship_scoresheet_details[39].append(sheet.field40)  # Run Penalty 15
                 championship_scoresheet_details[40].append(sheet.field41)  # Run Penalty 16
                 championship_scoresheet_details[41].append(sheet.field42)  # Run Penalty 17
+                championship_scoresheet_details[42].append(sheet.field43 or 0)
             
 
 
@@ -1664,6 +1714,7 @@ def get_scoresheet_details_for_contest(request):
           "5": other_penalties_scoresheet_details[4],
           "6": other_penalties_scoresheet_details[5],
           "7": other_penalties_scoresheet_details[6],
+          "8": other_penalties_scoresheet_details[7],
         }
         redesign_scoresheet_response = {
             "1": redesign_scoresheet_details[0],
@@ -1719,6 +1770,7 @@ def get_scoresheet_details_for_contest(request):
             "field40": championship_scoresheet_details[39],  # Run Penalty 15
             "field41": championship_scoresheet_details[40],  # Run Penalty 16
             "field42": championship_scoresheet_details[41],  # Run Penalty 17
+            "field43": championship_scoresheet_details[42],
         }
 
         team_responses[team.id] = {

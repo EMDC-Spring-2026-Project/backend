@@ -78,7 +78,8 @@ class Judge(models.Model):
     first_name = models.CharField(max_length=50)
     last_name = models.CharField(max_length=50)
     phone_number = models.CharField(max_length=20)
-    contestid = models.IntegerField(db_index=True)
+    # A judge can outlive a contest. Active memberships live in MapContestToJudge.
+    contestid = models.IntegerField(db_index=True, null=True)
     presentation=models.BooleanField(default=False)
     mdo=models.BooleanField(default=False)
     journal=models.BooleanField(default=False)
@@ -276,6 +277,21 @@ class Scoresheet(models.Model):
     field40 = models.FloatField(null=True, blank=True)
     field41 = models.FloatField(null=True, blank=True)
     field42 = models.FloatField(null=True, blank=True)
+    # General penalty 8 comes after the existing championship run fields.
+    field43 = models.FloatField(null=True, blank=True)
+
+    ELECTRONIC_STEPS_FIELDS = {
+        ScoresheetEnum.OTHERPENALTIES: "field8",
+        ScoresheetEnum.CHAMPIONSHIP: "field43",
+    }
+
+    def _validate_electronic_steps(self):
+        # The first two steps are free. Clients send points, not a step count.
+        field = self.ELECTRONIC_STEPS_FIELDS.get(self.sheetType)
+        if field:
+            value = getattr(self, field)
+            if value is not None and float(value) % 10 != 0:
+                raise ModelValidationError({field: "Deduct 10 points per electronic step beyond two."})
 
     @staticmethod
     def _penalty_value_error(value, points, *, increment=False, maximum_count=None):
@@ -296,6 +312,7 @@ class Scoresheet(models.Model):
         return None
 
     def _validate_penalty_values(self):
+        self._validate_electronic_steps()
         errors = {}
         if self.sheetType == ScoresheetEnum.RUNPENALTIES:
             rules = {
@@ -407,6 +424,13 @@ class Scoresheet(models.Model):
             raise ModelValidationError(errors)
 
     def save(self, *args, **kwargs):
+        # Blank containers can bypass Django's blank=True validation, and
+        # False would silently become a zero deduction during float conversion.
+        step_field = self.ELECTRONIC_STEPS_FIELDS.get(self.sheetType)
+        if step_field:
+            deduction = getattr(self, step_field)
+            if isinstance(deduction, (bool, list, dict, tuple)) or deduction == "":
+                raise ModelValidationError({step_field: "Enter a numeric deduction or zero."})
         # Validate stored field types and lengths for drafts as well as submits,
         # so bad numbers or oversized comments receive a validation response.
         self.clean_fields()
@@ -415,9 +439,9 @@ class Scoresheet(models.Model):
         if self.sheetType == ScoresheetEnum.RUNPENALTIES:
             penalty_fields = (*range(1, 9), *range(10, 18))
         elif self.sheetType == ScoresheetEnum.OTHERPENALTIES:
-            penalty_fields = range(1, 8)
+            penalty_fields = range(1, 9)
         elif self.sheetType == ScoresheetEnum.CHAMPIONSHIP:
-            penalty_fields = range(19, 43)
+            penalty_fields = range(19, 44)
         else:
             penalty_fields = ()
         for number in penalty_fields:
@@ -428,6 +452,8 @@ class Scoresheet(models.Model):
         # Only run validation if the scoresheet is being submitted (not just saved as draft)
         if self.isSubmitted:
             self.clean()
+        else:
+            self._validate_electronic_steps()
         super().save(*args, **kwargs)
 
 

@@ -12,8 +12,10 @@ from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from ...models import (
+    Judge,
+    Teams,
     MapScoresheetToTeamJudge,
     Scoresheet,
     ScoresheetEnum,
@@ -37,13 +39,15 @@ def _dashboard_scoresheet_total(sheet):
     sheet_type = sheet['sheetType']
     if sheet_type == ScoresheetEnum.RUNPENALTIES:
         fields = (*range(1, 9), *range(10, 18))
-    elif sheet_type in (ScoresheetEnum.OTHERPENALTIES, ScoresheetEnum.REDESIGN):
+    elif sheet_type == ScoresheetEnum.OTHERPENALTIES:
+        return -sum(abs(sheet.get(f'field{i}') or 0) for i in range(1, 9))
+    elif sheet_type == ScoresheetEnum.REDESIGN:
         fields = range(1, 8)
     elif sheet_type == ScoresheetEnum.CHAMPIONSHIP:
         # Fields 9 and 18 contain comments. Penalties are deductions, including
         # legacy sheets that stored their magnitudes as positive numbers.
         earned = sum(sheet.get(f'field{i}') or 0 for i in (*range(1, 9), *range(10, 18)))
-        penalties = sum(abs(sheet.get(f'field{i}') or 0) for i in range(19, 43))
+        penalties = sum(abs(sheet.get(f'field{i}') or 0) for i in range(19, 44))
         return earned - penalties
     else:
         fields = range(1, 9)
@@ -116,11 +120,18 @@ def create_score_sheet_mapping(request):
                 {"detail": "You cannot create scoresheet mappings for this team."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        result = map_score_sheet(request.data)
+        with transaction.atomic():
+            result = map_score_sheet(request.data)
         return Response(result, status=status.HTTP_201_CREATED)
 
     except ValidationError as e:
         return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
+
+    except IntegrityError:
+        return Response(
+            {"detail": "The assignment changed. Refresh and check the team, judge and scoresheet."},
+            status=status.HTTP_409_CONFLICT,
+        )
 
     except Exception:
         logger.exception("Unexpected error while creating a scoresheet mapping")
@@ -569,11 +580,16 @@ def delete_score_sheet_mapping(map_id):
 
 def map_score_sheet(map_data):
     serializer = MapScoreSheetToTeamJudgeSerializer(data=map_data)
-    if serializer.is_valid():
-        serializer.save()
-        return serializer.data
-
-    raise ValidationError(serializer.errors)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    if not Teams.objects.filter(pk=data["teamid"]).exists():
+        raise ValidationError({"teamid": "Team not found."})
+    if not Judge.objects.filter(pk=data["judgeid"]).exists():
+        raise ValidationError({"judgeid": "Judge not found."})
+    if not Scoresheet.objects.filter(pk=data["scoresheetid"], sheetType=data["sheetType"]).exists():
+        raise ValidationError({"scoresheetid": "Scoresheet not found or type does not match."})
+    serializer.save()
+    return serializer.data
 
 
 def map_score_sheets_for_team_in_cluster(team_id, cluster_id):
