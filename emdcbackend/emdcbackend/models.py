@@ -401,12 +401,14 @@ class Scoresheet(models.Model):
             except (TypeError, ValueError):
                 errors[field_name] = "Score must be a number."
                 continue
-            if numeric_value < 0 or numeric_value > maximum:
+            # A string such as "NaN" converts to a float but has no valid score range.
+            if not 0 <= numeric_value <= maximum:
                 errors[field_name] = f"Score must be between 0 and {maximum}."
         if errors:
             raise ModelValidationError(errors)
 
-    def save(self, *args, **kwargs):
+    def prepare_for_save(self):
+        """Apply the same validation and normalization to single and grouped writes."""
         # Validate stored field types and lengths for drafts as well as submits,
         # so bad numbers or oversized comments receive a validation response.
         self.clean_fields()
@@ -428,6 +430,9 @@ class Scoresheet(models.Model):
         # Only run validation if the scoresheet is being submitted (not just saved as draft)
         if self.isSubmitted:
             self.clean()
+
+    def save(self, *args, **kwargs):
+        self.prepare_for_save()
         super().save(*args, **kwargs)
 
 

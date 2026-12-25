@@ -21,7 +21,9 @@ from .views.organizer import create_organizer, organizer_by_id, edit_organizer, 
 
 from .views.coach import create_coach, coach_by_id, edit_coach, delete_coach, coach_get_all
 from .views.health import api_health
+from .views.judge_dashboard import judge_dashboard, judge_group_sheets
 from .views.contest import contest_by_id, contest_get_all, create_contest, edit_contest, delete_contest, publish_contest_results
+from .views.public_results import public_results
 from .views.team import (
     create_team, team_by_id, edit_team, delete_team_by_id, get_teams_by_team_rank,
     create_team_after_judge, is_team_disqualified, get_all_teams
@@ -39,7 +41,7 @@ from .views.Maps.MapContestToTeam import create_contest_team_mapping, get_teams_
     get_contest_id_by_team_id, delete_contest_team_mapping_by_id, get_contests_by_team_ids
 
 from .views.scoresheets import (
-    create_score_sheet, edit_score_sheet, scores_by_id, delete_score_sheet,
+    create_score_sheet, edit_score_sheet, submit_batch, save_batch, scores_by_id, delete_score_sheet,
     edit_score_sheet_field, update_scores, get_scoresheet_details_by_team, get_scoresheet_details_for_contest,  multi_team_general_penalties, multi_team_run_penalties
 )
 from .views.admin import create_admin, admins_get_all, admin_by_id, delete_admin, edit_admin
@@ -92,6 +94,9 @@ urlpatterns = [
 
     # Judges
     path('api/judge/get/<int:judge_id>/', judge_by_id, name='judge_by_id'),
+    path('api/judge/dashboard/<int:judge_id>/', judge_dashboard, name='judge_dashboard'),
+    path('api/judge/groupSheets/<int:judge_id>/<int:contest_id>/<int:sheet_type>/',
+         judge_group_sheets, name='judge_group_sheets'),
     path('api/judge/getAll/', get_all_judges, name='get_all_judges'),
     path('api/judge/create/', create_judge, name='create_judge'),
     path('api/judge/edit/', edit_judge, name='edit_judge'),
@@ -194,6 +199,7 @@ urlpatterns = [
 
     # Contests
     path('api/contest/get/<int:contest_id>/', contest_by_id, name='contest_by_id'),
+    path('api/contest/results/<int:contest_id>/', public_results, name='public_results'),
     path('api/contest/getAll/', contest_get_all, name='contest_get_all'),
     path('api/contest/create/', create_contest, name='create_contest'),
     path('api/contest/edit/', edit_contest, name='edit_contest'),
@@ -204,6 +210,8 @@ urlpatterns = [
     path('api/scoreSheet/get/<int:scores_id>/', scores_by_id, name='scores_by_id'),
     path('api/scoreSheet/create/', create_score_sheet, name='create_score_sheets'),
     path('api/scoreSheet/edit/', edit_score_sheet, name='edit_score_sheets'),
+    path('api/scoreSheet/submitBatch/', submit_batch, name='submit_score_batch'),
+    path('api/scoreSheet/saveBatch/', save_batch, name='save_score_batch'),
     path('api/scoreSheet/delete/<int:scores_id>/', delete_score_sheet, name='delete_score_sheets'),
     path('api/scoreSheet/edit/editField/', edit_score_sheet_field, name='edit_score_sheet_field'),
     path('api/scoreSheet/edit/updateScores/', update_scores, name='update_scores'),

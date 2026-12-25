@@ -15,7 +15,7 @@ from ...models import (
     MapContestToOrganizer,
 )
 from ...serializers import CoachToTeamSerializer, CoachSerializer, TeamSerializer
-from ...score_visibility import apply_team_result_visibility
+from ...score_visibility import apply_team_list_visibility
 
 
 def _can_manage_team(user, team_id):
@@ -66,10 +66,7 @@ def teams_by_coach_id(request, coach_id):
     team_ids = mappings.values_list('teamid', flat=True)
     teams = Teams.objects.filter(id__in=team_ids).order_by('-id')
 
-    team_data = []
-    for team in teams:
-        team_dict = TeamSerializer(instance=team).data
-        team_data.append(apply_team_result_visibility(request.user, team_dict))
+    team_data = apply_team_list_visibility(request.user, TeamSerializer(teams, many=True).data)
     
     return Response({"Teams": team_data}, status=status.HTTP_200_OK)
 

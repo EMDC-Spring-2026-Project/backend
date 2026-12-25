@@ -128,60 +128,70 @@ def cluster_by_judge_id(request, judge_id):
         )
 
 
+def active_judge_clusters(judge_id):
+    """Resolve contest-specific and legacy assignments with three reads."""
+    mappings = list(MapJudgeToCluster.objects.filter(judgeid=judge_id))
+    cluster_ids = [mapping.clusterid for mapping in mappings]
+    clusters_by_id = {
+        cluster.id: cluster
+        for cluster in JudgeClusters.objects.filter(
+            id__in=cluster_ids, is_active=True
+        )
+    }
+
+    by_cluster = {pk: set() for pk in clusters_by_id}
+    for cluster_id, contest_id in MapContestToCluster.objects.filter(
+        clusterid__in=by_cluster
+    ).values_list("clusterid", "contestid"):
+        by_cluster[cluster_id].add(contest_id)
+
+    cluster_data = []
+    for assignment in mappings:
+        cluster = clusters_by_id.get(assignment.clusterid)
+        if cluster is None:
+            continue
+
+        contest_ids = by_cluster[cluster.id]
+        if assignment.contestid is not None:
+            # A contest-specific judge assignment is authoritative. Ignore
+            # stale mappings whose cluster is no longer linked to it.
+            if assignment.contestid not in contest_ids:
+                continue
+            contest_id = assignment.contestid
+        elif len(contest_ids) == 1:
+            # Legacy assignments are safe to infer only for a single-contest cluster.
+            contest_id = next(iter(contest_ids))
+        elif len(contest_ids) > 1:
+            # An old assignment on a shared cluster cannot be attributed safely.
+            continue
+        else:
+            contest_id = None
+
+        cluster_payload = {
+            "id": cluster.pk, "cluster_name": cluster.cluster_name,
+            "cluster_type": cluster.cluster_type, "is_active": cluster.is_active,
+        }
+        cluster_payload["contest_id"] = contest_id
+        cluster_payload["sheet_flags"] = {
+            "presentation": assignment.presentation,
+            "journal": assignment.journal,
+            "mdo": assignment.mdo,
+            "runpenalties": assignment.runpenalties,
+            "otherpenalties": assignment.otherpenalties,
+            "redesign": assignment.redesign,
+            "championship": assignment.championship,
+        }
+        cluster_data.append(cluster_payload)
+    return cluster_data
+
+
 @api_view(["GET"])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
 def all_clusters_by_judge_id(request, judge_id):
     """Get all clusters for a judge across all contests"""
     try:
-        
-        mappings = list(MapJudgeToCluster.objects.filter(judgeid=judge_id))
-        cluster_ids = [mapping.clusterid for mapping in mappings]
-        clusters_by_id = {
-            cluster.id: cluster
-            for cluster in JudgeClusters.objects.filter(
-                id__in=cluster_ids, is_active=True
-            )
-        }
-
-        cluster_data = []
-        for assignment in mappings:
-            cluster = clusters_by_id.get(assignment.clusterid)
-            if cluster is None:
-                continue
-
-            contest_ids = set(MapContestToCluster.objects.filter(
-                clusterid=cluster.id
-            ).values_list("contestid", flat=True))
-            if assignment.contestid is not None:
-                # A contest-specific judge assignment is authoritative. Ignore
-                # stale mappings whose cluster is no longer linked to it.
-                if assignment.contestid not in contest_ids:
-                    continue
-                contest_id = assignment.contestid
-            elif len(contest_ids) == 1:
-                # Legacy assignments are safe to infer only for a single-contest cluster.
-                contest_id = next(iter(contest_ids))
-            elif len(contest_ids) > 1:
-                # An old assignment on a shared cluster cannot be attributed safely.
-                continue
-            else:
-                contest_id = None
-
-            cluster_payload = JudgeClustersSerializer(instance=cluster).data
-            cluster_payload["contest_id"] = contest_id
-            cluster_payload["sheet_flags"] = {
-                "presentation": assignment.presentation,
-                "journal": assignment.journal,
-                "mdo": assignment.mdo,
-                "runpenalties": assignment.runpenalties,
-                "otherpenalties": assignment.otherpenalties,
-                "redesign": assignment.redesign,
-                "championship": assignment.championship,
-            }
-            cluster_data.append(cluster_payload)
-
-        return Response({"Clusters": cluster_data}, status=status.HTTP_200_OK)
+        return Response({"Clusters": active_judge_clusters(judge_id)}, status=status.HTTP_200_OK)
     except Exception:
         logger.exception("Unexpected error while loading clusters for judge %s", judge_id)
         return Response(

@@ -79,8 +79,18 @@ The server will be available at `http://127.0.0.1:7004/`
 The production Docker image starts Gunicorn. To run it outside Docker, install the requirements (which include Gunicorn) and run:
 
 ```bash
-gunicorn --bind 0.0.0.0:7004 --workers 3 --access-logfile - --error-logfile - emdcbackend.wsgi:application
+gunicorn --bind 0.0.0.0:7004 --access-logfile - --error-logfile - emdcbackend.wsgi:application
 ```
+
+Run from the directory containing `manage.py` so Gunicorn loads `gunicorn.conf.py`.
+The default is one worker with two request threads to share ranking work and
+coordinate identical shared-password checks on a small CPU. Override with
+`WEB_CONCURRENCY` (workers) and `EMDC_THREADS` (threads per worker). Selecting
+multiple workers defaults to one thread per worker. Each worker has its own
+login checks, in-memory throttles and queue for ranking updates.
+The Docker health check runs a small query using the same `POSTGRES_*`
+environment variables as the app. Configure the hosting service to check
+`/api/health/` to verify that the running web process can also reach the database.
 
 Keep `DEBUG=0`, set a unique `DJANGO_SECRET_KEY`, configure the production database and allowed hosts, and run Django's deployment checks before going live. The local Docker Compose setup overrides the image command to use Django's auto-reloading development server.
 
@@ -227,6 +237,155 @@ emdcbackend/
 ├── manage.py
 └── requirements.txt
 ```
+
+## Local contest performance check
+
+With Docker running, run these commands from the backend repository.
+
+```sh
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 30 --viewers 90
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 30 --viewers 90 --submit-mode batch
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 30 --viewers 90 --submit-mode batch --group-drafts
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 60 --viewers 60 --submit-mode batch --group-drafts
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 60 --viewers 60 --submit-mode batch --group-drafts --threads 1
+python scripts/check_judge_burst.py --cpus 0.5 --isolate-server --judges 60 --viewers 60 --submit-mode batch --group-drafts
+python scripts/check_judge_burst.py --cpus 0.5 --isolate-server --judges 150 --viewers 150 --submit-mode batch --group-drafts
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 60 --viewers 60 --submit-mode batch
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 30 --viewers 90 --submit-mode parallel
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 120 --login-only
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 120 --dashboard-only
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 60 --viewers 60 --submit-mode batch --compare-dashboard
+python scripts/check_judge_burst.py --cpus 0.1 --isolate-server --judges 30 --viewers 90 --login-batch 5
+python scripts/check_judge_burst.py --cpus 0.5 --judges 30 --viewers 120
+python scripts/check_judge_burst.py --cpus 1 --judges 120 --viewers 30
+python scripts/check_judge_burst.py --cpus 2 --judges 120 --viewers 30
+python scripts/check_judge_burst.py --cpus 2 --judges 150 --viewers 50
+python scripts/check_judge_burst.py --cpus 0.5 --judges 120 --viewers 30 --login-batch 30
+```
+
+### Replay the December 60-team scenarios
+
+From the backend directory with Docker running, use the following PowerShell
+loop. It runs one scenario at a time. Each run uses a fresh private database,
+fake accounts and a warm, isolated Gunicorn server on loopback. No hosted URL,
+account, credentials file or local development database is needed.
+
+```powershell
+foreach ($mode in 'stress', 'realistic', 'reveal', 'ramp') {
+    python scripts/check_judge_burst.py --rehearsal $mode --cpus 0.1 --memory 512m
+    python scripts/check_judge_burst.py --rehearsal $mode --cpus 0.5 --memory 512m
+    python scripts/check_judge_burst.py --rehearsal $mode --cpus 1 --memory 2g
+}
+```
+
+The rehearsal has fixed participant counts, seeded scores, arrival times and
+pauses. The regular burst flags for judges, viewers, login and submission mode
+do not apply. Each `REPLAY` line reports successful request count, median,
+95th percentile and maximum in seconds, in that order, plus any errors.
+The stress run also fails if the 90-second limit keeps a judge from starting
+all six sheets. Work in progress can finish after the limit. A test with
+missing submissions cannot certify final ranks. See the
+[rehearsal results](LOCAL_PERFORMANCE.md#december-contest-rehearsal) for details.
+
+### Compare simultaneous submissions on paid plans
+
+For the paid-plan comparison, use the same number of judges and spectators.
+Run the pair below with 60, 100 and 150 of each to simulate 120, 200 and
+300 people. Run one test at a time so the servers do not compete for CPU.
+
+```sh
+python scripts/check_judge_burst.py --isolate-server --submit-mode batch --judges 150 --viewers 150 --cpus 0.5 --memory 512m
+python scripts/check_judge_burst.py --isolate-server --submit-mode batch --judges 150 --viewers 150 --cpus 1 --memory 2g
+```
+
+With `--isolate-server`, the runner verifies Docker's configured CPU, RAM
+and swap limits before generating traffic. See the [local comparison](LOCAL_PERFORMANCE.md#paid-plan-simulation)
+for the test conditions and timings.
+
+The runner builds the current backend and starts a disposable PostgreSQL 16
+database with 20 connections. By default, the Gunicorn server and the test
+client share 512 MB and the selected CPU limit. With `--isolate-server` the
+limits apply only to the server, the client runs in a separate container and
+one warm-up request precedes measurement. PostgreSQL runs separately in both
+modes. All traffic stays on a private loopback network. The test times
+simultaneous sign-ins and dashboard loads. Use `--dashboard-only` to stop
+after checking the identity, team and scoresheet assignments of each judge.
+Use `--compare-dashboard` to also time the previous six overlapping requests
+before the new one on the same warm server. With `--group-drafts` each judge
+also opens the multi-team page data, saves six drafts in a single request
+and reloads them before final submission. The test checks judge and team
+assignments, a zero, a blank, a unique comment and the unsubmitted status
+of every draft. When the judge count is divisible by six the
+fixture uses six-team groups. Otherwise it uses one group. It submits six
+sheets per judge while each spectator checks for results three times. It
+verifies every submitted score, team total, group rank, overall rank, public
+award, and the withdrawal of published results.
+
+For the 60-judge comparison, use the 0.1 CPU command with 60 viewers,
+`--submit-mode batch` and `--group-drafts`. Repeat the run sequentially.
+`Six-sheet batch` times the judge's single submission request. The
+`Mixed phase through verified rankings` time includes all spectator reads,
+their pauses, and the database checks after the burst. It provides an upper
+bound on when correct rankings were first available.
+
+During a burst, the background worker groups changes for one second and
+extends that window to at most three seconds if the same contest keeps
+receiving scores. Each submission still waits for its database transaction
+to commit. A judge's confirmation does not guarantee that the organizer's
+rankings have already refreshed. The organizer's explicit tabulation action
+still recalculates synchronously.
+
+Everyone reads the published results at once. Each request has a 20-second
+timeout. The single-save line reports the 95th percentile and maximum per save.
+
+The defaults are 30 judges and 30 spectators. Use `--threads 6` to compare
+the earlier thread count with the new default on the same code. Setting
+`--threads 1` switches Gunicorn to synchronous requests with one worker.
+To test sensitivity to database waits, add `--query-delay-ms 5` to either
+isolated 60-judge command. This uses a separate test entry point and
+adds five milliseconds to each Django cursor execution in the web server
+and ranking worker. It leaves the test client and fixture setup unchanged.
+The default is zero. Use 1–50 ms with `--isolate-server` for this experiment.
+It does not simulate connection setup, transfer time, or network jitter.
+
+The default `single` mode saves
+six sheets sequentially per judge. `--submit-mode batch` models Submit All
+with one request per six sheets. `--submit-mode parallel` reproduces the
+previous six concurrent requests per judge and may exceed the timeout.
+`--login-only` stops after verifying each judge's identity and unique session.
+No spectator traffic or scoring runs in that mode. Use `--login-batch` to separate
+the cost of simultaneous sign-ins from simultaneous scoring. Only sign-in is
+staggered. Use `--legacy-viewers` to compare the previous team list request
+during scoring with the current public results request.
+
+The updated judging page requires `GET /api/judge/dashboard/<judge_id>/`.
+It returns the judge's name and ID, teams with their contest and round status,
+each assigned sheet's ID, submission status and total, and a count of missing
+or inconsistent sheets. It does not return judge contact details, rubric
+answers, comments or team rankings. The individual scoring forms still
+load the full sheet when opened. Use the backend with this route before
+switching the frontend. Earlier frontend versions can still use the old routes.
+
+Release the backend before the frontend that uses `/api/contest/results/<id>/`
+and `POST /api/scoreSheet/submitBatch/`. The latter takes a `sheets` list
+of one to six distinct scoresheet edits and submits each as final.
+For open contests, the server checks each sheet independently and writes
+valid changes together. If the grouped update fails, it rolls back that
+update and retries the valid sheets individually. Closed-contest corrections
+retain individual audit records. Read `submitted_ids` and `failed_ids`
+even on HTTP 200. A contest closing during
+a batch can return HTTP 409 and roll back the entire batch. Reload the
+contest before trying again. A timeout leaves the
+outcome unknown. Check the saved sheets before retrying. Individual edit
+endpoints remain available. Background rankings group saves for one second.
+The Docker command reuses database connections for up to 30 seconds per
+request thread. Set `EMDC_DB_CONN_MAX_AGE=0` to disable reuse. Account for
+background ranking tasks and all replicas when sizing database connections.
+
+Record the commit and repeat runs on the same machine for comparisons. This
+check excludes browser rendering, hosting limits, external network delays and
+the hosted database. For a reported outage, compare the deployed revision,
+workload, timestamps, errors and server metrics before drawing conclusions.
 
 ## Environment Variables
 

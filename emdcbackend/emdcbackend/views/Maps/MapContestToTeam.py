@@ -13,7 +13,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from django.shortcuts import get_object_or_404
 from ...models import MapContestToTeam, Contest, Teams, MapContestToOrganizer, MapUserToRole
 from ...serializers import MapContestToTeamSerializer, ContestSerializer, TeamSerializer
-from ...score_visibility import apply_team_result_visibility
+from ...score_visibility import apply_team_list_visibility
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +59,7 @@ def get_teams_by_contest_id(request, contest_id):
         team_ids = mappings.values_list("teamid", flat=True)
         teams = Teams.objects.filter(id__in=team_ids).order_by("team_rank")
         serializer = TeamSerializer(teams, many=True)
-        team_data = [
-            apply_team_result_visibility(request.user, team)
-            for team in serializer.data
-        ]
+        team_data = apply_team_list_visibility(request.user, serializer.data)
 
         return Response(team_data, status=status.HTTP_200_OK)
     except Exception:

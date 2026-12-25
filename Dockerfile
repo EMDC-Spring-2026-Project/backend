@@ -85,9 +85,13 @@ RUN addgroup --system emdc && \
 
 EXPOSE 7004
 
+# Probe the configured database without starting another Django process on
+# every interval. Keep the password out of arguments and require a real query.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD ["python", "-c", "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE','emdcbackend.settings'); import django; django.setup(); from django.db import connection; connection.ensure_connection()"]
+  CMD PGHOST="$POSTGRES_HOST" PGPORT="${POSTGRES_PORT:-5432}" \
+      PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" PGDATABASE="$POSTGRES_DB" \
+      PGCONNECT_TIMEOUT=3 psql -X -w -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
 
 USER emdc
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:7004 --workers ${WEB_CONCURRENCY:-3} --access-logfile - --error-logfile - emdcbackend.wsgi:application"]
+CMD ["sh", "-c", "export EMDC_DB_CONN_MAX_AGE=${EMDC_DB_CONN_MAX_AGE:-30}; exec gunicorn --bind 0.0.0.0:7004 --access-logfile - --error-logfile - emdcbackend.wsgi:application"]

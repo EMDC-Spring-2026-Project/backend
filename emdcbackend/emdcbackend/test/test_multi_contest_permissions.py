@@ -1,6 +1,8 @@
 from datetime import date
 
 from django.contrib.auth.models import User
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -64,6 +66,63 @@ class MultiContestPermissionTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertIn("every contest it belongs to", response.data["detail"])
         self.assertTrue(Teams.objects.filter(id=team.id).exists())
+
+    def test_result_list_batches_checks_and_keeps_shared_results_private(self):
+        shared = self._link_team_to_both_contests()
+        own = [Teams.objects.create(team_name=f"Team {i}") for i in range(29)]
+        for team in own:
+            MapContestToTeam.objects.create(contestid=self.managed_contest.id, teamid=team.id)
+        Teams.objects.all().update(total_score=45, team_rank=1)
+        url = reverse("get_teams_by_contest_id", args=[self.managed_contest.id])
+
+        def results(limit):
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertLessEqual(len(queries), limit)
+            self.assertEqual(len(response.data), 30)
+            return {row["id"]: row["total_score"] for row in response.data}
+
+        expected = {team.id: 45 for team in own}
+        expected[shared.id] = 0
+        self.assertEqual(results(6), expected)
+        self.client.force_authenticate(user=None)
+        self.assertEqual(set(results(4).values()), {0})
+        self.managed_contest.results_published = True
+        self.managed_contest.save()
+        self.assertEqual(results(4), expected)
+        self.other_contest.results_published = True
+        self.other_contest.save()
+        self.assertEqual(set(results(4).values()), {45})
+
+    def test_judge_gets_only_assigned_advancement_in_batched_lists(self):
+        user = User.objects.create_user(username="judge-list")
+        judge = Judge.objects.create(first_name="List", last_name="Judge", contestid=self.managed_contest.id)
+        MapUserToRole.objects.create(uuid=user.id, role=3, relatedid=judge.id)
+        self.client.force_authenticate(user=user)
+        cluster = JudgeClusters.objects.create(cluster_name="Judge list")
+        assigned, other = [self._link_team_to_both_contests() for _ in range(2)]
+        Teams.objects.all().update(total_score=45, team_rank=1, advanced_to_championship=True)
+        for team in (assigned, other):
+            MapClusterToTeam.objects.create(clusterid=cluster.id, teamid=team.id)
+        sheet = Scoresheet.objects.create(sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False)
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=assigned.id, judgeid=judge.id, scoresheetid=sheet.id, sheetType=sheet.sheetType,
+        )
+        for url in (reverse("get_teams_by_contest_id", args=[self.managed_contest.id]),
+                    reverse("teams_by_cluster", args=[cluster.id])):
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertLessEqual(len(queries), 6)
+            rows = response.data if isinstance(response.data, list) else response.data["Teams"]
+            self.assertEqual(
+                {row["id"]: row["advanced_to_championship"] for row in rows},
+                {assigned.id: True, other.id: False},
+            )
+            for row in rows:
+                self.assertEqual(row["total_score"], 0)
+                self.assertIsNone(row["team_rank"])
 
     def test_organizer_can_still_view_shared_team_in_contest_rankings(self):
         team = self._link_team_to_both_contests()

@@ -50,6 +50,30 @@ def _dashboard_scoresheet_total(sheet):
     return sum(sheet.get(f'field{i}') or 0 for i in fields)
 
 
+def _dashboard_sheets(mappings, *, cluster_view=False):
+    """Read the judge's sheets in one batch, retaining the two response formats."""
+    mappings = list(mappings)
+    sheets = Scoresheet.objects.in_bulk([m.scoresheetid for m in mappings])
+    serializer = ScoresheetSerializer()
+    results = []
+    for mapping in mappings:
+        sheet = sheets.get(mapping.scoresheetid)
+        if sheet is None and cluster_view:
+            continue
+        details = {
+            "teamid": mapping.teamid, "judgeid": mapping.judgeid,
+            "scoresheetid": mapping.scoresheetid, "sheetType": mapping.sheetType,
+        }
+        if cluster_view:
+            details["id"] = mapping.id
+        item = {"mapping": details, "scoresheet": None}
+        if sheet is not None:
+            item["scoresheet"] = serializer.to_representation(sheet)
+            item["total"] = _dashboard_scoresheet_total(item["scoresheet"])
+        results.append(item)
+    return results
+
+
 def _is_admin(user):
     return user.is_superuser or MapUserToRole.objects.filter(
         uuid=user.id, role=MapUserToRole.RoleEnum.ADMIN
@@ -94,11 +118,28 @@ def _can_manage_contest(user, contest_id):
     ).exists()
 
 
-def _can_read_judge_mappings(user, judge_id, mappings):
-    if _is_admin(user) or _judge_role_matches(user, judge_id):
+def can_read_judge_mappings(user, judge_id, mappings, *, roles=None):
+    if user.is_superuser:
         return True
+    role = MapUserToRole.RoleEnum
+    if roles is None:
+        roles = list(MapUserToRole.objects.filter(uuid=user.pk).values_list("role", "relatedid"))
+    if (role.JUDGE, judge_id) in roles or any(kind == role.ADMIN for kind, _ in roles):
+        return True
+    organizers = [pk for kind, pk in roles if kind == role.ORGANIZER]
+    if not organizers:
+        return False
+    # Every assigned team must have a contest, and the organizer must
+    # manage all its contests, including those outside the current group.
     team_ids = set(mappings.values_list("teamid", flat=True))
-    return bool(team_ids) and all(_can_manage_team(user, team_id) for team_id in team_ids)
+    links = list(MapContestToTeam.objects.filter(teamid__in=team_ids).values_list("teamid", "contestid"))
+    if not team_ids or {team for team, _ in links} != team_ids:
+        return False
+    contests = {contest for _, contest in links}
+    managed = MapContestToOrganizer.objects.filter(
+        organizerid__in=organizers, contestid__in=contests
+    ).values_list("contestid", flat=True)
+    return contests == set(managed)
 
 
 @api_view(["POST"])
@@ -134,70 +175,25 @@ def create_score_sheet_mapping(request):
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
 def score_sheet_by_judge_team(request, judge_id, team_id, sheetType):
-    try:
-        if not (_judge_role_matches(request.user, judge_id) or _can_manage_team(request.user, team_id)):
-            return Response(
-                {"detail": "You cannot view this scoresheet."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-        # Get all mappings for this specific team/judge/sheetType combination
-        mappings = MapScoresheetToTeamJudge.objects.filter(
-            judgeid=judge_id, 
-            teamid=team_id, 
-            sheetType=sheetType
-        ).order_by('id')
-        
-        if not mappings.exists():
-            return Response({"error": "No mapping found for the provided judge, team, and sheet type."},
-                            status=status.HTTP_404_NOT_FOUND)
-        
-        # If multiple mappings exist, prioritize submitted scoresheets, then most recent
-        if mappings.count() > 1:
-            best_mapping = None
-            
-            for mapping in mappings:
-                try:
-                    scoresheet = Scoresheet.objects.get(id=mapping.scoresheetid)
-                    is_submitted = scoresheet.isSubmitted
-                    
-                    if best_mapping is None:
-                        best_mapping = mapping
-                    else:
-                        # Check if current mapping is submitted and existing is not
-                        try:
-                            existing_scoresheet = Scoresheet.objects.get(id=best_mapping.scoresheetid)
-                            existing_submitted = existing_scoresheet.isSubmitted
-                        except:
-                            existing_submitted = False
-                        
-                        if is_submitted and not existing_submitted:
-                            best_mapping = mapping
-                        elif not is_submitted and existing_submitted:
-                            pass  # Keep existing submitted mapping
-                        elif mapping.id > best_mapping.id:
-                            best_mapping = mapping
-                            
-                except Scoresheet.DoesNotExist:
-                    continue
-            
-            if best_mapping is None:
-                return Response({"error": "No valid scoresheet found for the provided judge, team, and sheet type."},
-                                status=status.HTTP_404_NOT_FOUND)
-            
-            mapping = best_mapping
-        else:
-            mapping = mappings.first()
-        
-        sheet = Scoresheet.objects.get(id=mapping.scoresheetid)
-        serializer = ScoresheetSerializer(instance=sheet)
-        return Response({"ScoreSheet": serializer.data}, status=status.HTTP_200_OK)
+    if not (_judge_role_matches(request.user, judge_id) or _can_manage_team(request.user, team_id)):
+        return Response({"detail": "You cannot view this scoresheet."}, status=status.HTTP_403_FORBIDDEN)
 
-    except MapScoresheetToTeamJudge.DoesNotExist:
+    # Read each table once, including on legacy databases with duplicate mappings.
+    ids = list(MapScoresheetToTeamJudge.objects.filter(
+        judgeid=judge_id, teamid=team_id, sheetType=sheetType,
+    ).order_by("-id").values_list("scoresheetid", flat=True))
+    if not ids:
         return Response({"error": "No mapping found for the provided judge, team, and sheet type."},
                         status=status.HTTP_404_NOT_FOUND)
 
-    except Scoresheet.DoesNotExist:
-        return Response({"error": "Scoresheet not found."}, status=status.HTTP_404_NOT_FOUND)
+    sheets = Scoresheet.objects.filter(sheetType=sheetType).in_bulk(ids)
+    # Submitted takes priority. On ties max keeps the first (newest) mapping.
+    sheet = max((sheets[pk] for pk in ids if pk in sheets), key=lambda s: s.isSubmitted, default=None)
+    if sheet is None:
+        message = ("Scoresheet not found." if len(ids) == 1 else
+                   "No valid scoresheet found for the provided judge, team, and sheet type.")
+        return Response({"error": message}, status=status.HTTP_404_NOT_FOUND)
+    return Response({"ScoreSheet": ScoresheetSerializer(instance=sheet).data})
 
 
 @api_view(["GET"])
@@ -208,44 +204,13 @@ def score_sheets_by_judge(request, judge_id):
         # Fetch mappings for the given judge
         mappings = MapScoresheetToTeamJudge.objects.filter(judgeid=judge_id)
 
-        if not _can_read_judge_mappings(request.user, judge_id, mappings):
+        if not can_read_judge_mappings(request.user, judge_id, mappings):
             return Response(
                 {"detail": "You cannot view scoresheets for this judge."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if not mappings.exists():
-            # Return empty list instead of 404 to simplify client handling
-            return Response({"ScoreSheets": []}, status=status.HTTP_200_OK)
-
-        # Prepare data to return mappings with scoresheets
-        results = []
-        for mapping in mappings:
-            # Fetch the scoresheet by its ID
-            try:
-                score_sheet = Scoresheet.objects.get(id=mapping.scoresheetid)
-                serializer = ScoresheetSerializer(score_sheet).data
-                total_score = _dashboard_scoresheet_total(serializer)
-                results.append({
-                    "mapping": {
-                        "teamid": mapping.teamid,
-                        "judgeid": mapping.judgeid,
-                        "scoresheetid": mapping.scoresheetid,
-                        "sheetType": mapping.sheetType,
-                    },
-                    "scoresheet": serializer,  # Serialize the scoresheet
-                    "total": total_score
-                })
-            except Scoresheet.DoesNotExist:
-                results.append({
-                    "mapping": {
-                        "teamid": mapping.teamid,
-                        "judgeid": mapping.judgeid,
-                        "scoresheetid": mapping.scoresheetid,
-                        "sheetType": mapping.sheetType,
-                    },
-                    "scoresheet": None  # Or handle this case as needed
-                })
+        results = _dashboard_sheets(mappings)
 
         return Response({"ScoreSheets": results}, status=status.HTTP_200_OK)
 
@@ -276,38 +241,13 @@ def score_sheets_by_judge_and_cluster(request, judge_id, cluster_id):
             teamid__in=team_ids
         )
 
-        if not _can_read_judge_mappings(request.user, judge_id, mappings):
+        if not can_read_judge_mappings(request.user, judge_id, mappings):
             return Response(
                 {"detail": "You cannot view scoresheets for this judge."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if not mappings.exists():
-            # Return empty list instead of 404 to simplify client handling
-            return Response({"ScoreSheets": []}, status=status.HTTP_200_OK)
-
-        # Prepare data to return mappings with scoresheets
-        results = []
-        for mapping in mappings:
-            # Fetch the scoresheet by its ID
-            try:
-                score_sheet = Scoresheet.objects.get(id=mapping.scoresheetid)
-                serializer = ScoresheetSerializer(score_sheet).data
-                total_score = _dashboard_scoresheet_total(serializer)
-                
-                results.append({
-                    "mapping": {
-                        "id": mapping.id,
-                        "teamid": mapping.teamid,
-                        "judgeid": mapping.judgeid,
-                        "scoresheetid": mapping.scoresheetid,
-                        "sheetType": mapping.sheetType
-                    },
-                    "scoresheet": serializer,
-                    "total": total_score
-                })
-            except Scoresheet.DoesNotExist:
-                continue
+        results = _dashboard_sheets(mappings, cluster_view=True)
 
         return Response({"ScoreSheets": results}, status=status.HTTP_200_OK)
 
