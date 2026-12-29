@@ -1,0 +1,13 @@
+# Template for a dedicated monitoring host's user crontab. Do not install
+# until the operator has tested mail delivery and the off-site mount.
+SHELL=/bin/sh
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=replace-with-operator@example.invalid
+
+# Discard successful output. Cron mails stderr on failures.
+*/5 * * * * timeout 30s python3 /opt/emdc/scripts/check_operations.py --health https://contest.example >/dev/null || echo "EMDC readiness check failed or timed out" >&2
+15 * * * * timeout 20m python3 /opt/emdc/scripts/check_operations.py --backup-dir /mnt/emdc-offsite --max-age-hours 26 >/dev/null || echo "EMDC off-site backup check failed or timed out" >&2
+
+# Only the backup job reads credentials. Its shell file must export POSTGRES_*
+# settings and be readable only by this service account.
+0 2 * * * ( . /etc/emdc/backup.env && timeout 45m python3 /opt/emdc/scripts/check_operations.py --create-on-mount /mnt/emdc-offsite ) >/dev/null 2>&1 || echo "EMDC backup failed or timed out" >&2

@@ -10,6 +10,7 @@ class APIHealthTests(APITestCase):
         response = self.client.get(reverse("api_health"))
 
         self.assertEqual(response.status_code, 200)
+        self.assertIn("no-store", response["Cache-Control"])
         self.assertEqual(response.json(), {"status": "ok"})
 
     def test_health_endpoint_returns_generic_unavailable_when_database_fails(self):
@@ -21,6 +22,7 @@ class APIHealthTests(APITestCase):
                 response = self.client.get(reverse("api_health"))
 
         self.assertEqual(response.status_code, 503)
+        self.assertIn("no-store", response["Cache-Control"])
         self.assertEqual(response.json(), {"status": "unavailable"})
         self.assertNotIn("sensitive database detail", response.content.decode())
 

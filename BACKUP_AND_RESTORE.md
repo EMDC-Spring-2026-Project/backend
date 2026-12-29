@@ -56,6 +56,49 @@ scoresheets, and published results before treating the recovery as successful.
 4. Perform and document a test restore before the first live contest.
 5. Record the date, archive name, and person who verified each restore drill.
 
+## Scheduled checks
+
+Use a protected backup host with a separate, access-controlled off-site
+filesystem mounted at `/mnt/emdc-offsite`. Use a dedicated mount supporting
+hard links. Python must recognize the directory as a mount point. If the
+volume goes offline, the scheduled job refuses to write to the underlying
+local directory. Keep the default UTC filenames and set retention on the
+storage provider. The job never removes older archives.
+
+Run the following command from the repository root with the PostgreSQL
+environment settings supplied by the backup host's secret store.
+
+```sh
+python scripts/check_operations.py --create-on-mount /mnt/emdc-offsite
+```
+
+On an independent monitoring host with Python 3.12 and a compatible
+`pg_restore`, schedule these as separate commands. Substitute the API origin
+and the read-only location of the off-site copies.
+
+```sh
+python scripts/check_operations.py --health https://contest.example
+python scripts/check_operations.py --backup-dir /mnt/offsite/emdc --max-age-hours 26
+```
+
+Check readiness every few minutes and backups hourly. Configure the scheduler
+to notify the contest operator on nonzero exit or missed runs. The health
+probe requires a fresh successful response from `/api/health/`. The backup
+probe checks the newest timestamped pair for age, checksum and a complete
+read through `pg_restore` without executing the SQL. A missing half of that pair fails the check even if older files
+are valid. Continue rehearsing full restores separately. These commands
+run once and do not install a schedule or send alerts.
+
+[Example crontab](scripts/operations.cron.example) provides a daily export,
+hourly verification and five-minute readiness probe for a Linux host with
+GNU timeout and working cron mail delivery. Replace the example address,
+origin and paths. Use an account with minimal database permissions and a
+protected shell file outside the repository for the backup job only. Test
+delivery to the designated operator before relying on it. Set a separate
+missed-run alert in the monitoring service, since cron cannot report its own
+outage. Configure host log alerts for application errors, including ranking
+worker failures that can occur even while the health endpoint responds.
+
 ## Automated verification
 
 The CI recovery drill creates source and target databases in a disposable

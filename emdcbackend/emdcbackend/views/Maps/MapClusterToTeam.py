@@ -15,7 +15,7 @@ from rest_framework.permissions import IsAuthenticated
 from django.shortcuts import get_object_or_404
 from ...models import JudgeClusters, Teams, MapClusterToTeam, MapJudgeToCluster, MapContestToCluster, MapContestToOrganizer, MapUserToRole
 from ...serializers import TeamSerializer, ClusterToTeamSerializer, JudgeClustersSerializer
-from ...score_visibility import apply_team_result_visibility
+from ...score_visibility import apply_team_list_visibility
 from rest_framework.exceptions import ValidationError
 
 
@@ -146,7 +146,7 @@ def get_teams_by_cluster_rank(request):
         cluster_rank__isnull=False
     ).order_by('cluster_rank')
     serializer = TeamSerializer(teams, many=True)
-    team_data = [apply_team_result_visibility(request.user, row) for row in serializer.data]
+    team_data = apply_team_list_visibility(request.user, serializer.data)
     return Response({"Teams": team_data}, status=status.HTTP_200_OK)
 
 
@@ -169,7 +169,7 @@ def teams_by_judge_id(request, judge_id):
         # Get the actual team objects
         teams = Teams.objects.filter(id__in=team_ids)
         serializer = TeamSerializer(teams, many=True)
-        team_data = [apply_team_result_visibility(request.user, row) for row in serializer.data]
+        team_data = apply_team_list_visibility(request.user, serializer.data)
 
         return Response({"Teams": team_data}, status=status.HTTP_200_OK)
     except Exception:

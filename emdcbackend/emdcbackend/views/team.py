@@ -3,10 +3,10 @@ import logging
 from .Maps.MapClusterToContest import get_all_teams_cluster
 from ..models import Teams, Scoresheet, MapScoresheetToTeamJudge, MapContestToTeam, MapClusterToTeam, \
     MapCoachToTeam, MapUserToRole, Coach, Judge, MapJudgeToCluster, Contest, JudgeClusters, MapContestToCluster, \
-    MapContestToJudge, MapContestToOrganizer
+    MapContestToJudge, MapContestToOrganizer, SpecialAward, Votes
 from .coach import create_coach, create_user_and_coach, get_coach
 from ..serializers import TeamSerializer, ScoresheetSerializer, CoachSerializer
-from ..score_visibility import apply_team_result_visibility
+from ..score_visibility import apply_team_list_visibility, apply_team_result_visibility
 from .scoresheets import create_score_sheets_for_team, make_sheets_for_team
 from .Maps.MapUserToRole import get_role_mapping, create_user_role_map
 from .Maps.MapCoachToTeam import create_coach_to_team_map
@@ -480,58 +480,23 @@ def delete_team_by_id(request, team_id):
         )
     try:
         with transaction.atomic():
-            # Import here to avoid circulars at module import time
-            from ..models import (
-                MapContestToTeam,
-                MapClusterToTeam,
-                MapCoachToTeam,
-                MapScoresheetToTeamJudge,
-                Scoresheet,
-            )
-            
-            # Try to import MapAwardToTeam if it exists (optional model)
-            MapAwardToTeam = None
-            try:
-                from ..models import MapAwardToTeam
-            except ImportError:
-                # MapAwardToTeam doesn't exist in this deployment, skip it
-                pass
+            if Votes.objects.filter(votedteamid=team_id).exists():
+                return Response({"detail": "This team still has votes. Review them before deleting the team."},
+                                status=status.HTTP_409_CONFLICT)
+            # Preserve award definitions and their contest links for reassignment.
+            SpecialAward.objects.filter(teamid=team_id).update(teamid=0)
 
-            # 1) Delete score sheet mappings first and collect score sheet ids
+            # Gather the sheet IDs before removing the links.
             scoresheet_ids = list(
                 MapScoresheetToTeamJudge.objects.filter(teamid=team_id)
                 .values_list("scoresheetid", flat=True)
             )
             MapScoresheetToTeamJudge.objects.filter(teamid=team_id).delete()
 
-            # 2) Delete explicit score sheets linked to this team
-            # Some schemas keep a direct team FK; others only via mapping ids
-            try:
-                if scoresheet_ids:
-                    Scoresheet.objects.filter(id__in=scoresheet_ids).delete()
-            except Exception:
-                # Ignore if schema differs
-                pass
-            try:
-                # In case Scoresheet has teamid FK
-                Scoresheet.objects.filter(teamid=team_id).delete()
-            except Exception:
-                pass
+            if scoresheet_ids:
+                Scoresheet.objects.filter(id__in=scoresheet_ids).delete()
 
-            # 3) Delete all other mapping tables that reference this team
-            MapContestToTeam.objects.filter(teamid=team_id).delete()
-            MapClusterToTeam.objects.filter(teamid=team_id).delete()
-            MapCoachToTeam.objects.filter(teamid=team_id).delete()
-
-            # Only try to delete MapAwardToTeam if the model exists
-            if MapAwardToTeam is not None:
-                try:
-                    MapAwardToTeam.objects.filter(teamid=team_id).delete()
-                except Exception:
-                    # Award mapping may not exist in some deployments
-                    pass
-
-            # 4) Finally delete the team
+            # The database removes the remaining team links.
             team.delete()
 
         return Response(
@@ -600,7 +565,7 @@ def get_teams_by_team_rank(request):
     mappings = MapContestToTeam.objects.filter(contestid=contestid)
     teams = Teams.objects.filter(id__in=mappings.values_list('teamid', flat=True,),team_rank__isnull=False).order_by('team_rank')
     serializer = TeamSerializer(teams, many=True)
-    team_data = [apply_team_result_visibility(request.user, row) for row in serializer.data]
+    team_data = apply_team_list_visibility(request.user, serializer.data)
     return Response({"Teams": team_data}, status=status.HTTP_200_OK)
 
 
@@ -708,7 +673,7 @@ def get_all_teams(request):
     try:
         teams = Teams.objects.filter(id__in=_visible_team_ids(request.user))
         serializer = TeamSerializer(teams, many=True)
-        team_data = [apply_team_result_visibility(request.user, row) for row in serializer.data]
+        team_data = apply_team_list_visibility(request.user, serializer.data)
         return Response({"teams": team_data}, status=status.HTTP_200_OK)
 
     except Exception:

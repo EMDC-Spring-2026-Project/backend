@@ -295,12 +295,12 @@ DATABASES = {
         "PASSWORD": os.getenv("POSTGRES_PASSWORD"),
         "HOST": os.getenv("POSTGRES_HOST"),
         "PORT": os.getenv("POSTGRES_PORT", "5432"),
+        # Reuse one connection per request thread during contest bursts.
+        # Set to zero for hosts that require per-request connections.
+        "CONN_MAX_AGE": int(os.getenv("EMDC_DB_CONN_MAX_AGE", "60")),
+        "CONN_HEALTH_CHECKS": True,
     }
 }
-
-# Connection pooling - reuse connections for better performance
-CONN_MAX_AGE = 60
-
 
 # ============================================================================
 # Password validation

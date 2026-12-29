@@ -95,12 +95,15 @@ class CleanupOrphanedMappingsCommandTests(TestCase):
         
         # Delete the contest
         self.contest.delete()
+        self.assertFalse(MapContestToJudge.objects.filter(pk=valid_mapping.pk).exists())
+        self.judge.refresh_from_db()
+        self.assertIsNone(self.judge.contestid)
         
         out = StringIO()
         call_command('cleanup_orphaned_mappings', stdout=out)
         output = out.getvalue()
         
-        # Should clean up mappings for deleted contest
-        self.assertIn('Successfully removed', output)
+        # New deletions no longer leave work for the old cleanup command.
+        self.assertIn('No orphaned mappings found', output)
         self.assertFalse(MapContestToJudge.objects.filter(id=valid_mapping.id).exists())
 

@@ -54,6 +54,15 @@ class ScoresheetAPITests(APITestCase):
             journal=True
         )
 
+    def test_save_response_matches_full_serializer_for_all_rubrics(self):
+        from ..views.scoresheets import _saved_sheet_data
+
+        for rubric in ScoresheetEnum.values:
+            with self.subTest(rubric=rubric):
+                sheet = Scoresheet.objects.create(sheetType=rubric, isSubmitted=False,
+                                                  field1=0, field9="Note", field18="")
+                self.assertEqual(_saved_sheet_data(sheet), ScoresheetSerializer(sheet).data)
+
     def test_judge_cannot_change_scores_after_contest_closes(self):
         judge_user = User.objects.create_user(
             username="closed-contest-judge@example.com", password="password"
