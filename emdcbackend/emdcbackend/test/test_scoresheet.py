@@ -54,6 +54,303 @@ class ScoresheetAPITests(APITestCase):
             journal=True
         )
 
+    def test_judge_save_returns_stored_values_with_bounded_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        user = User.objects.create_user(username="assigned")
+        self.client.force_authenticate(user=user)
+        MapUserToRole.objects.create(uuid=user.id, role=3, relatedid=self.judge.pk)
+        MapContestToJudge.objects.create(contestid=self.contest.pk, judgeid=self.judge.pk)
+        MapContestToTeam.objects.create(contestid=self.contest.pk, teamid=self.team.pk)
+        sheet = Scoresheet.objects.create(
+            sheetType=ScoresheetEnum.OTHERPENALTIES, isSubmitted=False,
+            **{f"field{n}": 0 for n in range(1, 8)},
+        )
+        MapScoresheetToTeamJudge.objects.create(
+            teamid=self.team.pk, judgeid=self.judge.pk, scoresheetid=sheet.pk, sheetType=sheet.sheetType,
+        )
+        for view, key, data in [
+            ("edit_score_sheets", "edit_score_sheets", {"field1": "5", "isSubmitted": True}),
+            ("update_scores", "updated_sheet", {"field1": 0}),
+            ("edit_score_sheet_field", "score_sheet", {"field": "field1", "new_value": 5}),
+        ]:
+            with self.subTest(view=view):
+                with CaptureQueriesContext(connection) as queries:
+                    response = self.client.post(reverse(view), {"id": sheet.pk, **data}, format="json")
+                self.assertEqual(response.status_code, 200, response.data)
+                reads = [q for q in queries if q["sql"].startswith("SELECT")]
+                self.assertLessEqual(len(reads), 9)
+                sheet.refresh_from_db()
+                self.assertEqual(response.json()[key], ScoresheetSerializer(sheet).data)
+
+    def _assigned_batch(self, count):
+        user = User.objects.create_user(username="panel-judge")
+        self.client.force_authenticate(user=user)
+        MapUserToRole.objects.create(uuid=user.pk, role=3, relatedid=self.judge.pk)
+        MapContestToJudge.objects.create(contestid=self.contest.pk, judgeid=self.judge.pk)
+        entries = []
+        for index in range(count):
+            team = self.team if not index else Teams.objects.create(team_name=f"Team {index}")
+            MapContestToTeam.objects.create(contestid=self.contest.pk, teamid=team.pk)
+            sheet = Scoresheet.objects.create(sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False)
+            MapScoresheetToTeamJudge.objects.create(
+                teamid=team.pk, judgeid=self.judge.pk, scoresheetid=sheet.pk, sheetType=sheet.sheetType,
+            )
+            entries.append({"id": sheet.pk, **{f"field{n}": 2.5 for n in range(1, 9)}})
+        return {"sheets": entries}
+
+    def test_save_batch_preserves_blanks_zeros_and_does_not_submit_or_recalculate(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        payload = self._assigned_batch(6)
+        ids = [entry["id"] for entry in payload["sheets"]]
+        Scoresheet.objects.filter(pk__in=ids).update(field1=4)
+        payload["sheets"][0].update(field1=None, field2=0, field9="Good work")
+        with patch("emdcbackend.views.scoresheets._schedule_contests") as schedule:
+            with CaptureQueriesContext(connection) as queries:
+                result = self.client.post(reverse("save_score_batch"), payload, format="json")
+            schedule.assert_not_called()
+        self.assertEqual(result.json(), {"saved_ids": ids, "failed_ids": []})
+        self.assertEqual(sum(q["sql"].startswith("UPDATE") for q in queries), 1)
+        self.assertFalse(Scoresheet.objects.filter(pk__in=ids, isSubmitted=True).exists())
+        sheet = Scoresheet.objects.get(pk=ids[0])
+        self.assertIsNone(sheet.field1)
+        self.assertEqual(sheet.field2, 0)
+        self.assertEqual(sheet.field9, "Good work")
+
+    def test_save_batch_checks_each_permission_and_does_not_toggle_submission(self):
+        payload = self._assigned_batch(4)
+        a, b, c, d = payload["sheets"]
+        a["isSubmitted"] = True
+        MapScoresheetToTeamJudge.objects.filter(scoresheetid=b["id"]).delete()
+        Scoresheet.objects.filter(pk__in=[c["id"], d["id"]]).update(field1=4, isSubmitted=True)
+        d["field1"] = None
+        with patch("emdcbackend.views.scoresheets._schedule_contests") as schedule:
+            result = self.client.post(reverse("save_score_batch"), payload, format="json")
+            schedule.assert_called_once_with({self.contest.pk})
+        self.assertEqual(result.json(), {"saved_ids": [c["id"]], "failed_ids": [a["id"], b["id"], d["id"]]})
+        self.assertFalse(Scoresheet.objects.get(pk=a["id"]).isSubmitted)
+        self.assertIsNone(Scoresheet.objects.get(pk=b["id"]).field1)
+        self.assertTrue(Scoresheet.objects.get(pk=c["id"]).isSubmitted)
+        self.assertEqual(Scoresheet.objects.get(pk=d["id"]).field1, 4)
+
+    def test_save_batch_penalties_and_closed_contest_protection(self):
+        payload = self._assigned_batch(1)
+        entry, = payload["sheets"]
+        Scoresheet.objects.filter(pk=entry["id"]).update(sheetType=ScoresheetEnum.OTHERPENALTIES)
+        MapScoresheetToTeamJudge.objects.filter(scoresheetid=entry["id"]).update(sheetType=ScoresheetEnum.OTHERPENALTIES)
+        entry.clear()
+        entry.update(id=MapScoresheetToTeamJudge.objects.get().scoresheetid, field1=5)
+        url = reverse("save_score_batch")
+        self.assertEqual(self.client.post(url, payload, format="json").json()["saved_ids"], [entry["id"]])
+        self.contest.is_open = False
+        self.contest.save()
+        entry["field1"] = 0
+        self.assertEqual(self.client.post(url, payload, format="json").json()["saved_ids"], [])
+        self.assertEqual(Scoresheet.objects.get(pk=entry["id"]).field1, -5)
+
+    def test_batch_uses_bounded_reads_for_six_submissions(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        payload = self._assigned_batch(6)
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.json()["submitted_ids"], [s["id"] for s in payload["sheets"]])
+        # PostgreSQL reads the locked rows, assignments, initial contest
+        # status, finals state and final contest status once each.
+        limit = 5 if connection.vendor == "postgresql" else 10
+        self.assertLessEqual(sum(q["sql"].lstrip().startswith("SELECT") for q in queries), limit)
+        self.assertEqual(sum(q["sql"].startswith("UPDATE") for q in queries), 1)
+        self.assertEqual(Scoresheet.objects.filter(field1=2.5, isSubmitted=True).count(), 6)
+
+        # A retry after a slow response should confirm the existing sheets without rewriting.
+        with CaptureQueriesContext(connection) as retry:
+            repeated = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(repeated.json(), response.json())
+        self.assertFalse(any(q["sql"].startswith("UPDATE") for q in retry))
+
+    def test_reused_batch_queries_read_current_roles_assignments_and_values(self):
+        payload = self._assigned_batch(2)
+        first, second = payload["sheets"]
+        url = reverse("submit_score_batch")
+        ids = [first["id"], second["id"]]
+        self.assertEqual(self.client.post(url, payload, format="json").json()["submitted_ids"], ids)
+
+        # Same IDs and SQL layout. A reassigned sheet must not be writable
+        # by the previous judge, even on the next request in the same session.
+        MapScoresheetToTeamJudge.objects.filter(scoresheetid=first["id"]).update(judgeid=self.judge.pk + 1)
+        first["field1"] = second["field1"] = 4
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.json(), {"submitted_ids": ids[1:], "failed_ids": ids[:1]})
+        self.assertEqual(Scoresheet.objects.get(pk=first["id"]).field1, 2.5)
+        self.assertEqual(Scoresheet.objects.get(pk=second["id"]).field1, 4)
+
+        MapUserToRole.objects.filter(role=MapUserToRole.RoleEnum.JUDGE).delete()
+        second["field1"] = 0
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.json(), {"submitted_ids": [], "failed_ids": ids})
+        self.assertEqual(Scoresheet.objects.get(pk=second["id"]).field1, 4)
+
+    def test_batch_does_not_treat_overlapping_organizer_id_as_judge_assignment(self):
+        from ..score_updates import score_access
+
+        payload = self._assigned_batch(1)
+        pk = payload["sheets"][0]["id"]
+        # The organizer and judge tables allocate IDs independently.
+        MapUserToRole.objects.create(uuid=self.user.pk, role=MapUserToRole.RoleEnum.ORGANIZER,
+                                     relatedid=self.judge.pk)
+        _, contests, links, teams = score_access(self.user.pk, [pk])
+        self.assertEqual(contests, set())
+        self.assertEqual(links[pk], {(self.team.pk, self.judge.pk)})
+        self.assertEqual(teams[self.team.pk], {self.contest.pk})
+
+    def test_batch_locks_sorted_ids_and_preserves_request_order_with_missing_sheet(self):
+        from ..score_updates import lock_score_rows
+
+        payload = self._assigned_batch(3)
+        ids = [s["id"] for s in payload["sheets"]]
+        Scoresheet.objects.filter(pk=ids[1]).delete()
+        payload["sheets"].reverse()
+        locked = lock_score_rows(ids[::-1])
+        self.assertEqual(list(locked), [ids[0], ids[2]])
+        self.assertTrue(all(not row.get_deferred_fields() for row in locked.values()))
+        response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.json(), {"submitted_ids": [ids[2], ids[0]], "failed_ids": [ids[1]]})
+
+    def test_batch_rejects_nonfinite_score_without_losing_valid_team(self):
+        payload = self._assigned_batch(2)
+        bad, good = payload["sheets"]
+        bad["field1"] = "NaN"
+        response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.json(), {"submitted_ids": [good["id"]], "failed_ids": [bad["id"]]})
+        self.assertIsNone(Scoresheet.objects.get(pk=bad["id"]).field1)
+        self.assertTrue(Scoresheet.objects.get(pk=good["id"]).isSubmitted)
+
+    def test_batch_updates_different_fields_and_handles_quoted_comments(self):
+        payload = self._assigned_batch(3)
+        first, second, third = payload["sheets"]
+        first["field9"] = "Judge's notes, 50% {a,b} — great!"
+        second.update(field2="3.5", field9=None)
+        third["field1"] = 999
+        response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.json(), {
+            "submitted_ids": [first["id"], second["id"]], "failed_ids": [third["id"]],
+        })
+        a, b, c = Scoresheet.objects.order_by("id")
+        self.assertEqual((a.field9, a.field2), (first["field9"], 2.5))
+        self.assertEqual((b.field9, b.field2), ("", 3.5))
+        self.assertFalse(c.isSubmitted)
+        self.assertIsNone(c.field2)
+
+    def test_batch_normalizes_penalties_and_rejects_invalid_increments(self):
+        payload = self._assigned_batch(3)
+        Scoresheet.objects.update(sheetType=ScoresheetEnum.OTHERPENALTIES)
+        MapScoresheetToTeamJudge.objects.update(sheetType=ScoresheetEnum.OTHERPENALTIES)
+        for entry, value in zip(payload["sheets"], (5, 4, -5)):
+            entry.update({f"field{n}": 0 for n in range(1, 8)})
+            entry.update(field1=value, field7=20)
+        a, b, c = [s["id"] for s in payload["sheets"]]
+        result = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(result.json(), {"submitted_ids": [a, c], "failed_ids": [b]})
+        self.assertEqual(Scoresheet.objects.filter(field1=-5, field7=-20, isSubmitted=True).count(), 2)
+
+    def test_failed_bulk_write_retries_only_valid_rows_and_reports_actual_saves(self):
+        from django.db import IntegrityError
+
+        payload = self._assigned_batch(3)
+        a, b, c = [s["id"] for s in payload["sheets"]]
+        original = Scoresheet.save
+
+        def reject_second(sheet, *args, **kwargs):
+            original(sheet, *args, **kwargs)
+            if sheet.pk == b:
+                raise IntegrityError("simulated row error")
+
+        with (
+            patch("emdcbackend.views.scoresheets.update_score_rows", side_effect=IntegrityError),
+            patch.object(Scoresheet, "save", reject_second),
+        ):
+            response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.json(), {"submitted_ids": [a, c], "failed_ids": [b]})
+        self.assertEqual(set(Scoresheet.objects.filter(isSubmitted=True).values_list("id", flat=True)), {a, c})
+
+    def test_closed_batch_preserves_individual_correction_records(self):
+        payload = self._assigned_batch(2)
+        self.client.force_authenticate(self.user)
+        self.contest.is_open = False
+        self.contest.save()
+        url = reverse("submit_score_batch")
+        self.assertEqual(self.client.post(url, payload, format="json").json()["submitted_ids"], [])
+        payload.update(correction_name="Official", correction_reason="Checked paper sheets")
+        result = self.client.post(url, payload, format="json")
+        self.assertEqual(result.json()["submitted_ids"], [s["id"] for s in payload["sheets"]])
+        self.assertEqual(ScoreCorrectionAudit.objects.filter(actor_name="Official").count(), 2)
+
+    def test_batch_rolls_back_if_contest_closes_during_save(self):
+        payload = self._assigned_batch(2)
+        with (
+            patch("emdcbackend.views.scoresheets._SheetGroup.read_closed",
+                  side_effect=[set(), {self.contest.pk}]),
+            patch("emdcbackend.views.scoresheets._schedule_contests") as schedule,
+        ):
+            response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.status_code, 409)
+        schedule.assert_not_called()
+        self.assertFalse(Scoresheet.objects.filter(isSubmitted=True).exists())
+        self.assertFalse(Scoresheet.objects.filter(field1=2.5).exists())
+
+    def test_batch_keeps_closed_contest_protection_for_shared_teams(self):
+        from ..models import Contest
+
+        payload = self._assigned_batch(2)
+        closed = Contest.objects.create(
+            name="Closed", date=self.contest.date, is_open=False, is_tabulated=True,
+        )
+        MapContestToTeam.objects.create(contestid=closed.pk, teamid=self.team.pk)
+        first, second = [s["id"] for s in payload["sheets"]]
+        response = self.client.post(reverse("submit_score_batch"), payload, format="json")
+        self.assertEqual(response.json(), {"submitted_ids": [second], "failed_ids": [first]})
+        self.assertFalse(Scoresheet.objects.get(pk=first).isSubmitted)
+
+    def test_submit_batch_checks_each_assignment_and_queues_only_successes(self):
+        user = User.objects.create_user(username="batch-judge")
+        self.client.force_authenticate(user=user)
+        MapUserToRole.objects.create(uuid=user.pk, role=3, relatedid=self.judge.pk)
+        MapContestToJudge.objects.create(contestid=self.contest.pk, judgeid=self.judge.pk)
+        ids = []
+        for i in range(3):
+            team = Teams.objects.create(team_name=f"Batch {i}")
+            MapContestToTeam.objects.create(contestid=self.contest.pk, teamid=team.pk)
+            sheet = Scoresheet.objects.create(sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=False)
+            MapScoresheetToTeamJudge.objects.create(
+                teamid=team.pk, judgeid=self.judge.pk if i < 2 else self.judge.pk + 1,
+                scoresheetid=sheet.pk, sheetType=sheet.sheetType,
+            )
+            ids.append(sheet.pk)
+        scores = {f"field{n}": 2 for n in range(1, 9)}
+        entries = [{"id": pk, **scores} for pk in ids]
+        entries[1]["field2"] = 999
+        url = reverse("submit_score_batch")
+        for invalid in ([], entries * 3, entries[:1] * 2, [None], [{"id": True}]):
+            self.assertEqual(self.client.post(url, {"sheets": invalid}, format="json").status_code, 400)
+        self.assertFalse(Scoresheet.objects.filter(pk__in=ids, isSubmitted=True).exists())
+        with patch("emdcbackend.views.scoresheets._schedule_contests") as schedule:
+            response = self.client.post(url, {"sheets": entries}, format="json")
+            self.assertEqual(response.json(), {"submitted_ids": ids[:1], "failed_ids": ids[1:]})
+            schedule.assert_called_once_with({self.contest.pk})
+        self.assertEqual(list(Scoresheet.objects.filter(
+            pk__in=ids, isSubmitted=True
+        ).values_list("id", flat=True)), ids[:1])
+        self.contest.is_open = False
+        self.contest.save()
+        entries[0]["field1"] = 1
+        result = self.client.post(url, {"sheets": entries[:1]}, format="json")
+        self.assertEqual(result.json(), {"submitted_ids": [], "failed_ids": ids[:1]})
+        self.assertEqual(Scoresheet.objects.get(pk=ids[0]).field1, 2)
+
     def test_judge_cannot_change_scores_after_contest_closes(self):
         judge_user = User.objects.create_user(
             username="closed-contest-judge@example.com", password="password"
@@ -241,8 +538,10 @@ class ScoresheetAPITests(APITestCase):
 
         with (
             patch.object(scoresheets, "_pending_contests", set()),
+            patch.object(scoresheets, "sleep") as pause,
             patch.object(scoresheets, "_tabulation_worker", None),
             patch.object(scoresheets.threading, "Thread") as worker,
+            patch.object(scoresheets, "close_old_connections"),
             patch.object(scoresheets.connections, "close_all"),
             patch("emdcbackend.views.tabulation.recompute_totals_and_ranks") as recompute,
         ):
@@ -253,10 +552,48 @@ class ScoresheetAPITests(APITestCase):
             worker.assert_called_once()
             worker.return_value.start.assert_called_once()
             worker.call_args.kwargs["target"]()
+            pause.assert_called_once()
             self.assertEqual(
                 [call.args[0] for call in recompute.call_args_list],
                 sorted([self.contest.id, other_contest.id]),
             )
+
+    def test_continuous_scoring_cannot_postpone_ranking_pass_indefinitely(self):
+        from ..views import scoresheets
+
+        pending = {5}
+        with (
+            patch.object(scoresheets, "_pending_contests", pending),
+            patch.object(scoresheets, "sleep", side_effect=lambda seconds: pending.update({5, 8})) as pause,
+        ):
+            self.assertEqual(scoresheets._next_tabulation_batch(), [5, 8])
+            self.assertEqual(pause.call_count, 3)
+            self.assertEqual(pending, set())
+
+    def test_scores_arriving_during_recomputation_trigger_another_pass(self):
+        from ..views import scoresheets
+
+        pending = {5}
+        processed = []
+
+        def recalculate(pk):
+            processed.append(pk)
+            if len(processed) == 1:
+                pending.update({5, 7})
+
+        with (
+            patch.object(scoresheets, "_pending_contests", pending),
+            patch.object(scoresheets, "_tabulation_worker", object()),
+            patch.object(scoresheets, "sleep") as pause,
+            patch.object(scoresheets, "close_old_connections"),
+            patch.object(scoresheets.connections, "close_all") as close,
+            patch("emdcbackend.views.tabulation.recompute_totals_and_ranks", side_effect=recalculate),
+        ):
+            scoresheets._drain_tabulation_queue()
+            self.assertEqual(processed, [5, 5, 7])
+            self.assertEqual(pause.call_count, 2)
+            self.assertIsNone(scoresheets._tabulation_worker)
+            close.assert_called_once()
 
     def test_missing_championship_sheets_is_admin_only(self):
         from ..views.scoresheets import create_missing_championship_scoresheets

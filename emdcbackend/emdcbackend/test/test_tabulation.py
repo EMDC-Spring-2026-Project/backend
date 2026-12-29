@@ -18,22 +18,53 @@ class TabulationAPITests(APITestCase):
     def test_contest_recalculation_uses_bounded_queries(self):
         from ..views.tabulation import recompute_totals_and_ranks
 
-        for index in range(9):
+        judge = Judge.objects.create(
+            first_name="Batch", last_name="Judge", contestid=self.contest.id
+        )
+        MapContestToJudge.objects.create(contestid=self.contest.id, judgeid=judge.id)
+        expected = {self.team.id: 0}
+        groups = [JudgeClusters.objects.create(cluster_name=f"Batch {i}") for i in range(15)]
+        for group in groups:
+            MapContestToCluster.objects.create(contestid=self.contest.pk, clusterid=group.pk)
+        expected_ranks = {self.team.id: 1}  # The original team is alone in its group.
+        for index in range(30):
             team = Teams.objects.create(team_name=f"Query Team {index}")
             MapContestToTeam.objects.create(
                 contestid=self.contest.id, teamid=team.id
             )
             MapClusterToTeam.objects.create(
-                clusterid=self.cluster.id, teamid=team.id
+                clusterid=groups[index // 2].id, teamid=team.id
             )
+            value = 1 + index % 2
+            expected_ranks[team.id] = 3 - value
+            sheet = Scoresheet.objects.create(
+                sheetType=ScoresheetEnum.PRESENTATION, isSubmitted=True,
+                **{f"field{n}": value for n in range(1, 9)},
+            )
+            MapScoresheetToTeamJudge.objects.create(
+                teamid=team.id, judgeid=judge.id, scoresheetid=sheet.id,
+                sheetType=sheet.sheetType,
+            )
+            expected[team.id] = 8 * value
 
         with CaptureQueriesContext(connection) as queries:
             recompute_totals_and_ranks(self.contest.id)
 
         self.assertLessEqual(
-            len(queries), 100,
+            len(queries), 30,
             f"Contest recalculation used {len(queries)} database queries",
         )
+        self.assertEqual(
+            dict(Teams.objects.filter(pk__in=expected.keys()).values_list("id", "total_score")),
+            expected,
+        )
+        self.assertEqual(
+            dict(Teams.objects.filter(pk__in=expected.keys()).values_list("id", "cluster_rank")),
+            expected_ranks,
+        )
+        with CaptureQueriesContext(connection) as repeat:
+            recompute_totals_and_ranks(self.contest.id)
+        self.assertFalse(any(q["sql"].startswith("UPDATE") for q in repeat))
 
     def test_redesign_total_includes_communication(self):
         self.cluster.cluster_type = "redesign"

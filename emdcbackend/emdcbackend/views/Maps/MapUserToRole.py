@@ -24,7 +24,7 @@ from ...models import (
     MapContestToJudge,
     MapContestToOrganizer,
 )
-from ...serializers import MapUserToRoleSerializer, CoachSerializer, OrganizerSerializer, JudgeSerializer, AdminSerializer
+from ...serializers import MapUserToRoleSerializer, CoachSerializer, OrganizerSerializer, AdminSerializer
 from django.shortcuts import get_object_or_404
 
 logger = logging.getLogger(__name__)
@@ -164,6 +164,11 @@ def get_role(user_id):
         # This could happen if role assignment failed during creation
         raise ValidationError(f"No role mapping found for user {user_id}. User may need role reassignment.")
 
+    return role_profile(mapping)
+
+
+def role_profile(mapping):
+    """Build the dashboard response from an already resolved account mapping."""
     if mapping.role == 1:
         admin = Admin.objects.get(id=mapping.relatedid)
         roleSerializer = AdminSerializer(instance=admin)
@@ -175,9 +180,13 @@ def get_role(user_id):
         return {"user_type": mapping.role, "user": roleSerializer.data}
 
     elif mapping.role == 3:
-        judge = Judge.objects.get(id=mapping.relatedid)
-        roleSerializer = JudgeSerializer(instance=judge)
-        return {"user_type": mapping.role, "user": roleSerializer.data}
+        # Login needs only the judge's primitive profile fields.
+        profile = Judge.objects.values(
+            "id", "first_name", "last_name", "phone_number", "contestid",
+            "presentation", "mdo", "journal", "runpenalties", "otherpenalties",
+            "redesign", "championship", "role",
+        ).get(id=mapping.relatedid)
+        return {"user_type": mapping.role, "user": profile}
 
     elif mapping.role == 4:
         coach = Coach.objects.get(id=mapping.relatedid)

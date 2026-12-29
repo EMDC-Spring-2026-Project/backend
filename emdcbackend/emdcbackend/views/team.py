@@ -6,7 +6,7 @@ from ..models import Teams, Scoresheet, MapScoresheetToTeamJudge, MapContestToTe
     MapContestToJudge, MapContestToOrganizer
 from .coach import create_coach, create_user_and_coach, get_coach
 from ..serializers import TeamSerializer, ScoresheetSerializer, CoachSerializer
-from ..score_visibility import apply_team_result_visibility
+from ..score_visibility import apply_team_list_visibility, apply_team_result_visibility
 from .scoresheets import create_score_sheets_for_team, make_sheets_for_team
 from .Maps.MapUserToRole import get_role_mapping, create_user_role_map
 from .Maps.MapCoachToTeam import create_coach_to_team_map
@@ -600,7 +600,7 @@ def get_teams_by_team_rank(request):
     mappings = MapContestToTeam.objects.filter(contestid=contestid)
     teams = Teams.objects.filter(id__in=mappings.values_list('teamid', flat=True,),team_rank__isnull=False).order_by('team_rank')
     serializer = TeamSerializer(teams, many=True)
-    team_data = [apply_team_result_visibility(request.user, row) for row in serializer.data]
+    team_data = apply_team_list_visibility(request.user, serializer.data)
     return Response({"Teams": team_data}, status=status.HTTP_200_OK)
 
 
@@ -708,7 +708,7 @@ def get_all_teams(request):
     try:
         teams = Teams.objects.filter(id__in=_visible_team_ids(request.user))
         serializer = TeamSerializer(teams, many=True)
-        team_data = [apply_team_result_visibility(request.user, row) for row in serializer.data]
+        team_data = apply_team_list_visibility(request.user, serializer.data)
         return Response({"teams": team_data}, status=status.HTTP_200_OK)
 
     except Exception:

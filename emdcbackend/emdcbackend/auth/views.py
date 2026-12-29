@@ -1,7 +1,12 @@
 """Session authentication and account-management API views."""
 
 import hashlib
+import hmac
 import logging
+import secrets
+import threading
+from concurrent.futures import Future
+from time import monotonic
 
 from django.contrib.auth.models import User
 from django.db import transaction
@@ -26,6 +31,7 @@ from django.contrib.auth.tokens import default_token_generator
 from django.http import JsonResponse
 from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import ensure_csrf_cookie, csrf_exempt
+from django.views.decorators.debug import sensitive_variables
 from django.contrib.auth import authenticate, login as dj_login, logout as dj_logout
 from django.contrib.auth.hashers import check_password
 from ..models import MapUserToRole, RoleSharedPassword
@@ -36,7 +42,7 @@ from .serializers import UserSerializer
 from .password_utils import send_set_password_email
 
 # If you use role lookups elsewhere, keep your import the same:
-from ..views.Maps.MapUserToRole import get_role
+from ..views.Maps.MapUserToRole import get_role, role_profile
 
 logger = logging.getLogger(__name__)
 
@@ -102,15 +108,70 @@ def _login_is_limited(request, username):
     return int(cache.get(user_key, 0)) >= LOGIN_FAILURE_LIMIT
 
 
+_verification_lock = threading.Lock()
+_verifications = {}
+_verification_key = secrets.token_bytes(32)
+_shared_successes = {}
+_SHARED_BURST_SECONDS = 3
+
+
+def _forget_shared_check(role, expires):
+    with _verification_lock:
+        current = _shared_successes.get(role)
+        if current and current[0] == expires:
+            del _shared_successes[role]
+
+
+@sensitive_variables()
+def _check_shared_password(role, password, encoded):
+    """Group identical shared-role checks during a short sign-in burst."""
+    # Every caller still fetches the account, role and current password hash.
+    # Never persist tags, share across workers, or extend expiry on a hit.
+    tag = hmac.digest(_verification_key, password.encode("utf-8"), "sha256")
+    key = (role, encoded, tag)
+    with _verification_lock:
+        recent = _shared_successes.get(role)
+        if (recent and monotonic() < recent[0] and recent[1] == encoded
+                and hmac.compare_digest(recent[2], tag)):
+            return True
+        pending = _verifications.get(key)
+        if pending is None:
+            _verifications[key] = pending = Future()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        return pending.result()
+
+    try:
+        valid = check_password(password, encoded)
+        if valid:
+            expires = monotonic() + _SHARED_BURST_SECONDS
+            timer = threading.Timer(_SHARED_BURST_SECONDS, _forget_shared_check, (role, expires))
+            timer.daemon = True
+            with _verification_lock:
+                timer.start()
+                _shared_successes[role] = (expires, encoded, tag)
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _verification_lock:
+            del _verifications[key]
+    pending.set_result(valid)
+    return valid
+
+
 
 @ensure_csrf_cookie
 @require_POST
+@sensitive_variables()
 def login_view(request):
     body = parse_body(request)
     username = body.get("username")
     password = body.get("password")
 
-    if not username or not password:
+    if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
         return JsonResponse({"detail": "username and password are required."}, status=400)
     if _login_is_limited(request, username):
         return JsonResponse(
@@ -118,41 +179,31 @@ def login_view(request):
             status=429,
         )
 
-    user = None
-    shared_password_checked = False
-
-    # For Organizer (2) and Judge (3), check shared password FIRST
-    # If shared password exists, ONLY use it (ignore individual passwords completely)
+    # Resolve the role once per sign-in, never across users or requests.
     try:
         fallback_user = User.objects.get(username=username)
-        role_map = MapUserToRole.objects.filter(uuid=fallback_user.id).first()
-        if role_map and role_map.role in [2, 3]:  # Organizer or Judge
-            role_value = int(role_map.role)
-            try:
-                shared = RoleSharedPassword.objects.get(role=role_value)
-                shared_password_checked = True
-                password_matches = check_password(password, shared.password_hash)
-                if password_matches:
-                    user = fallback_user
-                else:
-                    return _invalid_login_response(request, username)
-            except RoleSharedPassword.DoesNotExist:
-                return _invalid_login_response(request, username)
-    except User.DoesNotExist:
-        pass
+        role_map = MapUserToRole.objects.get(uuid=fallback_user.pk)
+    except (User.DoesNotExist, MapUserToRole.DoesNotExist):
+        role_map = None
+    except MapUserToRole.MultipleObjectsReturned:
+        return _invalid_login_response(request, username)
 
-    # For non-Organizer/Judge roles (Admin, Coach), use regular authentication
-    # For Organizer/Judge: if shared password doesn't exist, login fails (they can't use individual passwords)
-    # If shared_password_checked is True, we've already checked the shared password and it failed,
-    # so we should NOT check individual passwords - login should fail.
-    if not user and not shared_password_checked:
+    if role_map and role_map.role in (MapUserToRole.RoleEnum.ORGANIZER, MapUserToRole.RoleEnum.JUDGE):
+        try:
+            encoded = RoleSharedPassword.objects.values_list("password_hash", flat=True).get(role=role_map.role)
+        except RoleSharedPassword.DoesNotExist:
+            return _invalid_login_response(request, username)
+        if not _check_shared_password(role_map.role, password, encoded) or not fallback_user.is_active:
+            return _invalid_login_response(request, username)
+        user = fallback_user
+    else:
         user = authenticate(request, username=username, password=password)
 
     if not user:
         return _invalid_login_response(request, username)
 
     try:
-        role = get_role(user.id)
+        role = role_profile(role_map) if role_map and role_map.uuid == user.pk else get_role(user.id)
     except ValidationError:
         # Accounts without an EMDC role cannot use a dashboard. Return a clear
         # response rather than turning this data-integrity issue into a 500.
